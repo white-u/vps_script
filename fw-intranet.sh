@@ -154,7 +154,7 @@ sync_script() {
 
 # 依赖检查
 check_deps() {
-    local commands=(jq tar find ss sha256sum install realpath timeout)
+    local commands=(jq python3 tar find ss sha256sum install realpath timeout)
     local missing=() cmd
     for cmd in "${commands[@]}"; do
         command -v "$cmd" &>/dev/null || missing+=("$cmd")
@@ -166,11 +166,11 @@ check_deps() {
         if ! apt-get update -qq; then
             warn "部分 APT 软件源刷新失败；将使用现有索引继续安装。请检查上方报错的软件源。"
         fi
-        apt-get install -y -qq jq tar findutils iproute2 coreutils || true
+        apt-get install -y -qq jq python3 tar findutils iproute2 coreutils || true
     elif [ -f /etc/redhat-release ]; then
         local rpm_pm="yum"
         command -v dnf &>/dev/null && rpm_pm="dnf"
-        "$rpm_pm" install -y jq tar findutils iproute coreutils || true
+        "$rpm_pm" install -y jq python3 tar findutils iproute coreutils || true
     else
         err "不支持当前系统的自动依赖安装，缺少: ${missing[*]}"
     fi
@@ -240,21 +240,8 @@ init_meta() {
         fi
         return
     fi
-    # 同时校验 JSON 语法、字段类型和端口唯一性。
-    if ! jq -e '
-        type == "object" and (.rules | type == "array") and
-        all(.rules[];
-            . as $r |
-            ($r | type == "object") and
-            ($r.src_port | type == "number" and . == floor and . >= 1 and . <= 65535) and
-            ($r.dst_port | type == "number" and . == floor and . >= 1 and . <= 65535) and
-            ($r.dst_ip | type == "string" and
-                test("^[0-9]{1,3}([.][0-9]{1,3}){3}$") and
-                (split(".") | all(.[]; (tonumber >= 0 and tonumber <= 255)))) and
-            (($r.comment // "") | type == "string")
-        ) and
-        (([.rules[].src_port] | length) == ([.rules[].src_port] | unique | length))
-    ' "$META_FILE" >/dev/null 2>&1; then
+    # 列表和规则修改仍由 jq 读取，先确认 jq 也能解析这个文件。
+    if ! jq -e 'true' "$META_FILE" >/dev/null || ! parse_forward_data rules "$META_FILE" >/dev/null; then
         local backup="${META_FILE}.corrupt.$(date +%Y%m%d%H%M%S)"
         if ! cp -p "$META_FILE" "$backup" 2>/dev/null; then
             err "fw.json 结构无效，且无法创建备份；原文件保持不变"
@@ -288,17 +275,85 @@ validate_port() {
     fi
 }
 
-validate_ipv4() {
-    local ip=$1
-    if ! [[ "$ip" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
-        warn "无效 IP: $ip"; return 1
+# 输入和规则文件共用 IP 校验。规则文件保存裸地址，端口单独保存。
+parse_forward_data() {
+    python3 - "$@" <<'PY'
+import json
+import re
+import socket
+import sys
+
+
+def parse_ip(value):
+    if isinstance(value, str):
+        if re.fullmatch(r"[0-9]{1,3}(\.[0-9]{1,3}){3}", value):
+            # 兼容旧规则中的前导零，按十进制生成目标地址。
+            octets = [int(part) for part in value.split(".")]
+            if all(part <= 255 for part in octets):
+                return ".".join(str(part) for part in octets)
+        elif ":" in value and re.fullmatch(r"[0-9A-Fa-f:.]+", value):
+            try:
+                packed = socket.inet_pton(socket.AF_INET6, value)
+                return socket.inet_ntop(socket.AF_INET6, packed)
+            except OSError:
+                pass
+    raise ValueError("需要有效的 IPv4 或 IPv6 地址（不含端口或接口标识）")
+
+
+def parse_port(value):
+    if type(value) not in (int, float) or not 1 <= value <= 65535 or value != int(value):
+        raise ValueError("端口必须为 1-65535 的整数")
+    return int(value)
+
+
+def reject_constant(value):
+    raise ValueError(f"无效 JSON 数值 {value}")
+
+
+def read_endpoints(path):
+    with open(path, encoding="utf-8-sig") as file:
+        data = json.load(file, parse_constant=reject_constant)
+    if not isinstance(data, dict) or not isinstance(data.get("rules"), list):
+        raise ValueError("rules 必须为数组")
+
+    ports = set()
+    for index, rule in enumerate(data["rules"], 1):
+        try:
+            if not isinstance(rule, dict):
+                raise ValueError("规则必须为对象")
+            src = parse_port(rule.get("src_port"))
+            dst = parse_port(rule.get("dst_port"))
+            ip = parse_ip(rule.get("dst_ip"))
+            comment = rule.get("comment")
+            if comment is not None and comment is not False and not isinstance(comment, str):
+                raise ValueError("备注必须为文本")
+            if src in ports:
+                raise ValueError(f"监听端口 {src} 重复")
+        except ValueError as error:
+            raise ValueError(f"第 {index} 条规则：{error}") from error
+        ports.add(src)
+        print(f"{src}\t{ip}\t{dst}")
+
+
+try:
+    mode, value = sys.argv[1:]
+    if mode == "rules":
+        read_endpoints(value)
+    else:
+        if value.startswith("[") and value.endswith("]") and ":" in value:
+            value = value[1:-1]
+        print(parse_ip(value))
+except (OSError, ValueError, RecursionError) as error:
+    sys.exit(str(error))
+PY
+}
+
+format_endpoint() {
+    if [[ "$1" == *:* ]]; then
+        printf '[%s]:%s' "$1" "$2"
+    else
+        printf '%s:%s' "$1" "$2"
     fi
-    local IFS='.'; local -a parts=($ip); IFS=' '
-    local p; for p in "${parts[@]}"; do
-        if [[ $((10#$p)) -gt 255 ]]; then
-            warn "无效 IP: $ip"; return 1
-        fi
-    done
 }
 
 # 交互选择返回零起始索引；取消或输入结束返回失败，不输出索引。
@@ -526,30 +581,27 @@ generate_config() {
     _CLEANUP_FILES+=("$tmp_config")
 
     if ! printf '%s\n' \
-        '# 由 fw.sh 自动生成，请勿手动编辑' \
+        '# 由 fw-intranet 自动生成，请勿手动编辑' \
         '[log]' 'level = "warn"' 'output = "stdout"' '' \
         '[network]' 'use_udp = true' > "$tmp_config"; then
         warn "Realm 配置写入失败"
         return 1
     fi
 
-    local count
-    count=$(rule_count)
-    if [[ "$count" -gt 0 ]]; then
-        local rules
-        if ! rules=$(jq -r '.rules[] | [.src_port, .dst_ip, .dst_port] | @tsv' "$META_FILE"); then
-            warn "无法读取 Realm 转发规则"
-            return 1
-        fi
-
-        local listen_addr
+    local rules
+    if ! rules=$(parse_forward_data rules "$META_FILE"); then
+        warn "无法读取 Realm 转发规则"
+        return 1
+    fi
+    if [[ -n "$rules" ]]; then
+        local listen_addr sp dip dp remote
         listen_addr=$(detect_listen_addr)
 
         while IFS=$'\t' read -r sp dip dp; do
-            [[ -n "$sp" ]] || continue
+            remote=$(format_endpoint "$dip" "$dp")
             if ! printf '\n%s\n%s\n%s\n' '[[endpoints]]' \
                 "listen = \"${listen_addr}:${sp}\"" \
-                "remote = \"${dip}:${dp}\"" >> "$tmp_config"; then
+                "remote = \"${remote}\"" >> "$tmp_config"; then
                 warn "Realm 端点配置写入失败"
                 return 1
             fi
@@ -630,7 +682,7 @@ reload_realm() {
     fi
 
     local ports
-    if ! ports=$(jq -r '.rules[].src_port' "$META_FILE"); then
+    if ! ports=$(jq -r '.rules[].src_port | floor' "$META_FILE"); then
         warn "无法读取待检查的 Realm 监听端口"
         return 1
     fi
@@ -692,7 +744,7 @@ add_forward() {
 
     validate_port "$src_port" "源端口" || return 1
     validate_port "$dst_port" "目标端口" || return 1
-    validate_ipv4 "$dst_ip" || return 1
+    dst_ip=$(parse_forward_data address "$dst_ip") || return 1
 
     # 规范化端口
     src_port=$((10#$src_port))
@@ -739,7 +791,7 @@ add_forward() {
     fi
     _RECOVERY=()
     echo ""
-    info "转发已添加: :${src_port} → ${dst_ip}:${dst_port}"
+    info "转发已添加: :${src_port} → $(format_endpoint "$dst_ip" "$dst_port")"
     echo -e " ${YELLOW}注意: FW 不会修改防火墙；如外部无法连接，请自行放行 TCP/UDP ${src_port}${PLAIN}"
 }
 
@@ -795,7 +847,7 @@ delete_forward() {
 
 print_rule_table() {
     local rules i=1 sp dip dp cmt
-    if ! rules=$(jq -r '.rules[] | [.src_port, .dst_ip, .dst_port, (.comment // "")] | @tsv' "$META_FILE"); then
+    if ! rules=$(jq -r '.rules[] | [(.src_port | floor), .dst_ip, (.dst_port | floor), (.comment // "")] | @tsv' "$META_FILE"); then
         warn "无法读取规则"
         return 1
     fi
@@ -803,7 +855,7 @@ print_rule_table() {
     echo -e " ─────────────────────────────────────────────────────────────────────"
     while IFS=$'\t' read -r sp dip dp cmt; do
         [[ -n "$sp" ]] || continue
-        printf " [%d]  %-10s %-25s %s\n" "$i" ":${sp}" "${dip}:${dp}" "$cmt"
+        printf " [%d]  %-10s %-25s %s\n" "$i" ":${sp}" "$(format_endpoint "$dip" "$dp")" "$cmt"
         i=$((i + 1))
     done <<< "$rules"
 }
@@ -846,7 +898,7 @@ test_forward_rule() {
         validate_port "$preset_port" "源端口" || return 0
         preset_port=$((10#$preset_port))
         if ! rule=$(jq -r --argjson p "$preset_port" \
-            '.rules[]? | select(.src_port == $p) | [.src_port, .dst_ip, .dst_port] | @tsv' "$META_FILE"); then
+            '.rules[]? | select(.src_port == $p) | [(.src_port | floor), .dst_ip, (.dst_port | floor)] | @tsv' "$META_FILE"); then
             warn "无法读取转发规则"
             return 0
         fi
@@ -857,7 +909,7 @@ test_forward_rule() {
 
         local idx
         idx=$(read_rule_index "$count" "请选择要测试的序号") || return 0
-        if ! rule=$(jq -r ".rules[$idx] | [.src_port, .dst_ip, .dst_port] | @tsv" "$META_FILE"); then
+        if ! rule=$(jq -r ".rules[$idx] | [(.src_port | floor), .dst_ip, (.dst_port | floor)] | @tsv" "$META_FILE"); then
             warn "无法读取转发规则"
             pause_to_menu
             return 0
@@ -879,8 +931,11 @@ test_forward_rule() {
         return 0
     fi
 
+    dst_ip=$(parse_forward_data address "$dst_ip") || return 1
+    local remote
+    remote=$(format_endpoint "$dst_ip" "$dst_port")
     echo
-    echo -e " 检测: :${src_port} → ${dst_ip}:${dst_port}"
+    echo -e " 检测: :${src_port} → ${remote}"
     echo -e " ─────────────────────────────────────────────"
 
     local tcp_socket udp_socket
@@ -906,9 +961,9 @@ test_forward_rule() {
 
     if timeout 4 bash -c 'exec 3<>"/dev/tcp/${1}/${2}"' _ "$dst_ip" "$dst_port" \
         >/dev/null 2>&1; then
-        echo -e " ${GREEN}✓ 本机可连接目标 TCP ${dst_ip}:${dst_port}${PLAIN}"
+        echo -e " ${GREEN}✓ 本机可连接目标 TCP ${remote}${PLAIN}"
     else
-        echo -e " ${RED}✗ 本机无法连接目标 TCP ${dst_ip}:${dst_port}${PLAIN}"
+        echo -e " ${RED}✗ 本机无法连接目标 TCP ${remote}${PLAIN}"
     fi
 
     echo -e " ─────────────────────────────────────────────"
@@ -955,8 +1010,8 @@ pause_to_menu() {
 }
 
 print_rule_preview() {
-    printf '\n 转发规则: :%s → %s:%s（TCP/UDP）\n 备注: %s\n' \
-        "$1" "$2" "$3" "${4:-无}"
+    printf '\n 转发规则: :%s → %s（TCP/UDP）\n 备注: %s\n' \
+        "$1" "$(format_endpoint "$2" "$3")" "${4:-无}"
 }
 
 menu_add() {
@@ -975,10 +1030,10 @@ menu_add() {
     done
 
     while true; do
-        read -rp " 目标 IPv4 地址 (0 返回): " dst_ip || return 0
+        read -rp " 目标 IPv4 或 IPv6 地址 (0 返回): " dst_ip || return 0
         dst_ip=$(strip_cr "$dst_ip")
         [[ "$dst_ip" =~ ^0+$ ]] && return 0
-        validate_ipv4 "$dst_ip" || continue
+        dst_ip=$(parse_forward_data address "$dst_ip") || continue
         break
     done
 
@@ -1042,7 +1097,7 @@ menu_delete() {
 
     echo
     idx=$(read_rule_index "$count" "请选择要删除的序号") || return 0
-    if ! rule=$(jq -r ".rules[$idx] | [.src_port, .dst_ip, .dst_port, (.comment // \"\")] | @tsv" "$META_FILE"); then
+    if ! rule=$(jq -r ".rules[$idx] | [(.src_port | floor), .dst_ip, (.dst_port | floor), (.comment // \"\")] | @tsv" "$META_FILE"); then
         warn "无法读取转发规则"
         pause_to_menu
         return 0
@@ -1184,7 +1239,7 @@ show_help() {
     echo "   fw-intranet                交互菜单"
     echo "   fw-intranet install        从本地包安装或重装 Realm"
     echo "   fw-intranet list           列出转发规则"
-    echo "   fw-intranet add SP DIP DP [备注]"
+    echo "   fw-intranet add SP DIP DP [备注]  目标可填 IPv4 或 IPv6，端口单独填写"
     echo "   fw-intranet del SP         删除转发"
     echo "   fw-intranet status         服务状态"
     echo "   fw-intranet uninstall      卸载内网版"
