@@ -306,10 +306,11 @@ rollback_ssh_transaction() {
         fi
     fi
     if [[ "${SSH_RELOAD_ATTEMPTED:-0}" == 1 && "$config_restored" == 1 ]]; then
-        if ! sshd -t -f "$SSHD_CONFIG"; then
-            status=1
-        elif systemctl is-active --quiet "$SSH_SERVICE"; then
-            reload_ssh_and_verify "$SSH_ORIGINAL_PORT" || status=1
+        # 服务退出后由 systemd 重建 sshd 的运行目录并校验配置。
+        if systemctl is-active --quiet "$SSH_SERVICE"; then
+            if ! sshd -t -f "$SSHD_CONFIG" || ! reload_ssh_and_verify "$SSH_ORIGINAL_PORT"; then
+                status=1
+            fi
         elif ! systemctl start "$SSH_SERVICE" || ! wait_for_ssh_listener "$SSH_ORIGINAL_PORT" ''; then
             status=1
         fi

@@ -339,10 +339,11 @@ rollback_ssh_transaction() {
         fi
     fi
     if [[ "${SSH_RELOAD_ATTEMPTED:-0}" == 1 && "$config_restored" == 1 ]]; then
-        if ! sshd -t -f "$SSHD_CONFIG"; then
-            status=1
-        elif systemctl is-active --quiet "$SSH_SERVICE"; then
-            reload_ssh_and_verify "$SSH_ORIGINAL_PORT" || status=1
+        # 服务退出后由 systemd 重建 sshd 的运行目录并校验配置。
+        if systemctl is-active --quiet "$SSH_SERVICE"; then
+            if ! sshd -t -f "$SSHD_CONFIG" || ! reload_ssh_and_verify "$SSH_ORIGINAL_PORT"; then
+                status=1
+            fi
         elif ! systemctl start "$SSH_SERVICE" || ! wait_for_ssh_listener "$SSH_ORIGINAL_PORT" ''; then
             status=1
         fi
@@ -674,7 +675,7 @@ configure_bbr() {
 }
 
 configure_network_time() {
-    local service="" candidate load_state sync_status attempt
+    local service="" masked_service="" candidate load_state sync_status attempt
     local -a candidates=(chrony.service chronyd.service ntpsec.service ntp.service openntpd.service systemd-timesyncd.service)
     command -v timedatectl >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1 \
         || fail "网络校时需要 systemd、systemctl 和 timedatectl"
@@ -684,20 +685,32 @@ configure_network_time() {
     # 优先复用正在运行的服务，避免替换已有 chrony/NTP 配置。
     for candidate in "${candidates[@]}"; do
         if systemctl is-active --quiet "$candidate"; then
-            service=$candidate
+            if [[ $(systemctl show --property=LoadState --value "$candidate" 2>/dev/null) == "masked" ]]; then
+                masked_service=$candidate
+            else
+                service=$candidate
+            fi
             break
         fi
     done
-    if [ -z "$service" ]; then
+    if [[ -z "$service" && -z "$masked_service" ]]; then
         for candidate in "${candidates[@]}"; do
             load_state=$(systemctl show --property=LoadState --value "$candidate" 2>/dev/null)
-            if [[ "$load_state" == "loaded" || "$load_state" == "masked" ]]; then
+            if [[ "$load_state" == "loaded" ]]; then
                 service=$candidate
                 break
+            fi
+            if [[ "$load_state" == "masked" && -z "$masked_service" ]]; then
+                masked_service=$candidate
             fi
         done
     fi
     if [ -z "$service" ]; then
+        if [[ -n "$masked_service" ]]; then
+            TIME_SYNC_STATUS="已跳过（校时服务已屏蔽）"
+            warn "校时服务 ${masked_service} 已被屏蔽，保留系统设置。"
+            return 0
+        fi
         echo -e "${YELLOW}未检测到校时服务，正在安装 systemd-timesyncd...${NC}"
         apt-get install -y systemd-timesyncd || fail "校时服务安装失败，请检查 APT 源和网络"
         service=systemd-timesyncd.service

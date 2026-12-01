@@ -1251,18 +1251,58 @@ read_node_remark() {
   return 1
 }
 
-get_public_ip() {
-  local ip=""
-  for url in "https://api.ipify.org" "https://ip.sb" "https://checkip.amazonaws.com"; do
-    ip=$(curl -4s --max-time 3 "$url" 2>/dev/null) && [[ -n "$ip" ]] && break
-  done
-  if [[ -z "$ip" ]]; then
-    for url in "https://api64.ipify.org" "https://ip.sb"; do
-      ip=$(curl -6s --max-time 3 "$url" 2>/dev/null) && [[ -n "$ip" ]] && break
+valid_share_address() {
+  local address=$1 part rest count=0
+  local -a parts
+  if [[ "$address" != *:* ]]; then
+    [[ "$address" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+    IFS=. read -r -a parts <<< "$address"
+    for part in "${parts[@]}"; do
+      [[ "$part" == 0 || "$part" != 0* ]] && ((10#$part <= 255)) || return 1
     done
+    return 0
   fi
-  [[ -z "$ip" ]] && ip="YOUR_IP"
-  echo "$ip"
+  if [[ "$address" == *.* ]]; then
+    valid_share_address "${address##*:}" || return 1
+    address="${address%:*}:0:0"
+  fi
+  [[ "$address" =~ ^[0-9a-fA-F:]+$ && "$address" != *:::* ]] || return 1
+  [[ "$address" != :* || "$address" == ::* ]] || return 1
+  [[ "$address" != *: || "$address" == *:: ]] || return 1
+  rest=${address/::/}
+  [[ "$rest" != *::* ]] || return 1
+  IFS=: read -r -a parts <<< "$address"
+  for part in "${parts[@]}"; do
+    [[ -n "$part" ]] || continue
+    [[ ${#part} -le 4 ]] || return 1
+    count=$((count + 1))
+  done
+  if [[ "$address" == *::* ]]; then
+    ((count < 8))
+  else
+    ((count == 8))
+  fi
+}
+
+get_public_ip() {
+  local ip url
+  if [[ ${VT_SB_OFFLINE:-false} == true ]]; then
+    printf '%s\n' YOUR_IP
+    return
+  fi
+  for url in "https://api.ipify.org" "https://ip.sb" "https://checkip.amazonaws.com"; do
+    if ip=$(curl -q -fsS4 --max-time 3 "$url" 2>/dev/null) && valid_share_address "$ip"; then
+      printf '%s\n' "$ip"
+      return
+    fi
+  done
+  for url in "https://api64.ipify.org" "https://ip.sb"; do
+    if ip=$(curl -q -fsS6 --max-time 3 "$url" 2>/dev/null) && valid_share_address "$ip"; then
+      printf '%s\n' "$ip"
+      return
+    fi
+  done
+  printf '%s\n' YOUR_IP
 }
 
 urlencode() {
@@ -1282,9 +1322,9 @@ urlencode() {
 }
 
 show_node_info() {
-  local tag=$1 node=${2:-}
-  if [[ -z "$node" ]]; then node=$(get_sb_node "$tag") || return 1; fi
-  local ip; ip=$(get_public_ip)
+  local tag=$1 node ip=${3:-}
+  node=$(get_sb_node "$tag" "${2:-}") || return 1
+  if [[ -z "$ip" ]]; then ip=$(get_public_ip); fi
   local display_ip="$ip"
   [[ "$ip" == *:* ]] && display_ip="[$ip]"
 
@@ -1337,6 +1377,9 @@ show_node_info() {
     sb_heading '分享链接'
     printf '%s\n' "$link"
     show_node_qr "$link"
+  fi
+  if [[ "$ip" == YOUR_IP ]]; then
+    sb_warn '请用服务器可访问的地址替换 YOUR_IP。'
   fi
   echo
 }
@@ -1861,7 +1904,7 @@ manage_nodes_menu() {
 }
 
 share_node_menu() {
-  local id selection tag node
+  local id selection tag node ip
   if (( SB_NODE_COUNT == 0 )); then
     printf '暂无节点。\n'
     return 0
@@ -1871,8 +1914,9 @@ share_node_menu() {
   selection=$(jq -c --argjson id "$id" '.[$id - 1]' <<< "$SB_NODES") || return 1
   tag=$(jq -r '.tag' <<< "$selection") || return 1
   node=$(jq -c '.config' <<< "$selection") || return 1
-  get_sb_node "$tag" "$node" >/dev/null || return 1
-  show_node_info "$tag" "$node" || return 1
+  # 公网查询可能耗时，取得结果后再持锁校验并读取节点。
+  ip=$(get_public_ip)
+  with_sb_lock show_node_info "$tag" "$node" "$ip" || return 1
   pause_to_menu
 }
 

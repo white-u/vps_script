@@ -26,6 +26,7 @@ const GEO_LOOKUP_BUDGET_MS = 2500;
 const GEO_FAILURE_BACKOFF_MS = 30_000;
 const TELEGRAM_TIMEOUT_MS = 8000;
 const TG_DIVIDER = "━━━━━━━━━━━━━━";
+const ALL_NODES = "!all";
 const geoCache = new Map();
 let geoRateLimitedUntil = 0;
 
@@ -223,7 +224,7 @@ async function handleQuery(env, chatId, userId, text, isAdmin) {
   const page = Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage - 1 : 0;
 
   if (!target) return showNodeMenu(env, chatId, userId, isAdmin);
-  return showNodeReport(env, chatId, userId, isAdmin, target, null, page);
+  return showNodeReport(env, chatId, userId, isAdmin, target === "all" ? ALL_NODES : target, null, page);
 }
 
 async function handleCallbackQuery(env, callbackQuery) {
@@ -238,8 +239,8 @@ async function handleCallbackQuery(env, callbackQuery) {
   if (data === "!list") {
     return showNodeMenu(env, chatId, userId, isAdmin, messageId);
   }
-  if (data === "!all") {
-    return showNodeReport(env, chatId, userId, isAdmin, "all", messageId);
+  if (data === ALL_NODES) {
+    return showNodeReport(env, chatId, userId, isAdmin, ALL_NODES, messageId);
   }
   if (data === "!help") {
     return handleHelp(env, chatId, isAdmin, messageId);
@@ -255,10 +256,12 @@ async function handleCallbackQuery(env, callbackQuery) {
       ? handleUsers(env, chatId, messageId, Number(usersPageMatch[1]))
       : handleHelp(env, chatId, false, messageId);
   }
-  const reportPageMatch = data.match(/^!r:(\d+):([a-z0-9][a-z0-9_-]{0,63})$/);
+  const reportPageMatch = data.match(/^!r:(\d+):([a-z0-9][a-z0-9_-]{0,63}|!node:all)$/);
   if (reportPageMatch) {
     const page = Number(reportPageMatch[1]);
-    const target = reportPageMatch[2];
+    let target = reportPageMatch[2];
+    if (target === "all") target = ALL_NODES;
+    else if (target === "!node:all") target = "all";
     if (Number.isSafeInteger(page)) return showNodeReport(env, chatId, userId, isAdmin, target, messageId, page);
   }
   if (data === "!addhelp") {
@@ -319,7 +322,7 @@ async function showNodeMenu(env, chatId, userId, isAdmin, messageId = null) {
 async function showNodeReport(env, chatId, userId, isAdmin, target, messageId = null, pageIndex = 0) {
   let reportInputs = [];
   if (isAdmin) {
-    if (target === "all") {
+    if (target === ALL_NODES) {
       const rows = await env.DB.prepare("SELECT * FROM nodes ORDER BY node_key").all();
       reportInputs = (rows.results || []).map(row => reportInputFromRow(row, "all"));
     } else {
@@ -330,7 +333,7 @@ async function showNodeReport(env, chatId, userId, isAdmin, target, messageId = 
     const baseSql = `SELECT u.ports AS allowed_ports, n.node_key, n.node_id, n.config_json, n.updated_at
                      FROM users u JOIN nodes n ON n.node_key = u.node_key
                      WHERE u.user_id = ?1`;
-    if (target === "all") {
+    if (target === ALL_NODES) {
       const rows = await env.DB.prepare(`${baseSql} ORDER BY u.node_key`).bind(userId).all();
       reportInputs = (rows.results || []).map(row => reportInputFromRow(row, parseAllowedPorts(row.allowed_ports)));
     } else {
@@ -349,7 +352,7 @@ async function showNodeReport(env, chatId, userId, isAdmin, target, messageId = 
   const currentPage = Math.min(Math.max(0, pageIndex), pages.length - 1);
   let message = `${pages[currentPage]}\n\n${TG_DIVIDER}\n第 ${currentPage + 1} / ${pages.length} 页`;
   let commandPage = null;
-  if (pages.length > 1 && target !== "all") {
+  if (pages.length > 1 && target !== ALL_NODES) {
     if (currentPage + 1 < pages.length && !reportPageCallback(target, currentPage + 1)) commandPage = currentPage + 1;
     else if (currentPage > 0 && !reportPageCallback(target, currentPage - 1)) commandPage = currentPage - 1;
   }
@@ -473,13 +476,11 @@ async function handleAdd(env, chatId, text, messageId = null, updateId = null) {
   const configuredPortSet = new Set(configuredPorts);
   const missingPorts = ports.filter(port => !configuredPortSet.has(port));
   if (missingPorts.length) {
-    const shownPorts = configuredPorts.slice(0, 30).join(", ") || "无";
-    const suffix = configuredPorts.length > 30 ? " …" : "";
     return deliverTelegram(env, chatId, messageId, formatNotice(
       "❌", "端口未被监控",
       [
-        `无效端口  \`${missingPorts.join(", ")}\``,
-        `可用端口  \`${shownPorts}${suffix}\``
+        `无效端口  ${formatPortSummary(missingPorts, 30)}`,
+        `可用端口  ${formatPortSummary(configuredPorts, 30)}`
       ],
       "请先在对应 VPS 的 PM 中添加端口，并等待下一次云端上报。"
     ), helpKeyboard(true));
@@ -663,6 +664,11 @@ async function handleDelNode(env, chatId, text, updateId = null) {
   const nodeKey = args[1].toLowerCase();
   const keepUsers = args[2]?.toLowerCase() === "--keep";
 
+  if (args.length > 3 || (args.length === 3 && !keepUsers)) {
+    return tgReply(env, chatId, formatNotice(
+      "❌", "参数无效", ["用法 `/delnode 节点Key [--keep]`", "使用 `--keep` 保留用户权限。"]
+    ));
+  }
   if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(nodeKey)) {
     return tgReply(env, chatId, formatNotice("❌", "节点 Key 无效", ["节点 Key 格式错误。"]));
   }
@@ -932,8 +938,8 @@ function reportKeyboard(target, pageIndex, pageCount) {
   if (navigation.length) rows.push(navigation);
 
   const refreshTarget = pageIndex > 0
-    ? reportPageCallback(target, pageIndex) || (target === "all" ? "!all" : target)
-    : (target === "all" ? "!all" : target);
+    ? reportPageCallback(target, pageIndex) || target
+    : target;
   rows.push([
     { text: "⬅️ 返回节点列表", callback_data: "!list" },
     { text: "🔄 刷新", callback_data: refreshTarget }
@@ -942,7 +948,11 @@ function reportKeyboard(target, pageIndex, pageCount) {
 }
 
 function reportPageCallback(target, pageIndex) {
-  const data = `!r:${pageIndex}:${target}`;
+  // Keep the existing aggregate callback so buttons on old messages still work.
+  let key = target;
+  if (target === ALL_NODES) key = "all";
+  else if (target === "all") key = "!node:all";
+  const data = `!r:${pageIndex}:${key}`;
   return new TextEncoder().encode(data).length <= 64 ? data : null;
 }
 
@@ -1248,7 +1258,7 @@ function nodeMenuKeyboard(nodes, isAdmin) {
   if (nodes.length > 1) {
     inlineKeyboard.push([{
       text: isAdmin ? "📚 查看全部节点" : "📚 查看全部授权节点",
-      callback_data: "!all"
+      callback_data: ALL_NODES
     }]);
   }
   inlineKeyboard.push([{ text: "🧭 命令帮助", callback_data: "!help" }]);
