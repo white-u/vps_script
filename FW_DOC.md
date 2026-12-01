@@ -4,7 +4,7 @@ FW 使用 Realm 转发 TCP 和 UDP，支持查看服务状态、日志和规则�
 
 ## 安装
 
-以 root 在 Bash 中运行（需 `curl`），或从 `vt` 进入 FW。首次进入会安装 Realm。
+以 root 在 Bash 中运行（需 `curl`），或从 `vt` 进入 FW。首次进入会安装 Realm 核心，添加首条转发规则后服务启动。
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/white-u/vps_script/main/fw.sh)

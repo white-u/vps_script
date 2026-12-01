@@ -23,14 +23,15 @@ cleanup() {
 
 handle_signal() {
     local rc=$1
-    trap '' INT TERM
-    printf '\n操作已中断。\n' >&2
+    trap '' HUP INT TERM
     if [[ -n "${_RECOVERY[0]:-}" ]]; then
         rollback_pending true || true
     fi
+    printf '\n操作已中断。\n' >&2 || true
     exit "$rc"
 }
 trap cleanup EXIT
+trap 'handle_signal 129' HUP
 trap 'handle_signal 130' INT
 trap 'handle_signal 143' TERM
 
@@ -50,6 +51,9 @@ YELLOW="\033[33m"
 BLUE="\033[36m"
 DIM="\033[2m"
 PLAIN="\033[0m"
+if [[ ! -t 1 || -z ${TERM:-} || $TERM == dumb || $TERM == *-mono || ${NO_COLOR+x} ]]; then
+    RED="" GREEN="" YELLOW="" BLUE="" DIM="" PLAIN=""
+fi
 
 SCRIPT_VERSION="1.0.0"
 REALM_VERSION="2.9.6"
@@ -60,10 +64,18 @@ CONFIG_TOML="${CONFIG_DIR}/config.toml"
 META_FILE="${CONFIG_DIR}/fw.json"
 SERVICE_NAME="realm-intranet"
 SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
+REALM_LOCK_FILE="/run/${SERVICE_NAME}-manager.lock"
 
 # 快捷命令路径
 SCRIPT_PATH="/usr/local/bin/fw-intranet"
 # ==================== 基础函数 ====================
+with_realm_lock() {
+    {
+        flock -n 9 || { warn "有其他 Realm 管理操作正在执行，请稍后重试"; return 1; }
+        "$@"
+    } 9>> "$REALM_LOCK_FILE"
+}
+
 err() { echo -e "${RED}❌ 错误: $1${PLAIN}"; exit 1; }
 info() { echo -e "${GREEN}INFO: $1${PLAIN}"; }
 warn() { echo -e "${YELLOW}警告: $1${PLAIN}"; }
@@ -154,7 +166,7 @@ sync_script() {
 
 # 依赖检查
 check_deps() {
-    local commands=(jq python3 tar find ss sha256sum install realpath timeout)
+    local commands=(jq python3 tar find ss sha256sum install realpath timeout flock)
     local missing=() cmd
     for cmd in "${commands[@]}"; do
         command -v "$cmd" &>/dev/null || missing+=("$cmd")
@@ -166,11 +178,11 @@ check_deps() {
         if ! apt-get update -qq; then
             warn "部分 APT 软件源刷新失败；将使用现有索引继续安装。请检查上方报错的软件源。"
         fi
-        apt-get install -y -qq jq python3 tar findutils iproute2 coreutils || true
+        apt-get install -y -qq jq python3 tar findutils iproute2 coreutils util-linux || true
     elif [ -f /etc/redhat-release ]; then
         local rpm_pm="yum"
         command -v dnf &>/dev/null && rpm_pm="dnf"
-        "$rpm_pm" install -y jq python3 tar findutils iproute coreutils || true
+        "$rpm_pm" install -y jq python3 tar findutils iproute coreutils util-linux || true
     else
         err "不支持当前系统的自动依赖安装，缺少: ${missing[*]}"
     fi
@@ -229,7 +241,7 @@ get_realm_version() {
 # ==================== JSON 元数据 ====================
 
 init_meta() {
-    mkdir -p "$CONFIG_DIR"
+    mkdir -p "$CONFIG_DIR" || err "无法创建 Realm 配置目录"
     if [[ ! -f "$META_FILE" ]]; then
         local tmp_meta
         tmp_meta=$(mktemp "${META_FILE}.init.XXXXXX") || err "无法创建规则文件"
@@ -238,8 +250,14 @@ init_meta() {
             || ! chmod 600 "$tmp_meta" || ! mv -f "$tmp_meta" "$META_FILE"; then
             err "初始化规则文件失败"
         fi
-        return
+    else
+        validate_meta
+        chmod 600 "$META_FILE" 2>/dev/null || warn "无法将 fw.json 权限设为 600"
     fi
+}
+
+validate_meta() {
+    [[ -f "$META_FILE" ]] || return 0
     # 列表和规则修改仍由 jq 读取，先确认 jq 也能解析这个文件。
     if ! jq -e 'true' "$META_FILE" >/dev/null || ! parse_forward_data rules "$META_FILE" >/dev/null; then
         local backup="${META_FILE}.corrupt.$(date +%Y%m%d%H%M%S)"
@@ -248,7 +266,6 @@ init_meta() {
         fi
         err "fw.json 格式或规则结构无效，已保留为 ${backup}，请修复后重试"
     fi
-    chmod 600 "$META_FILE" 2>/dev/null || warn "无法将 fw.json 权限设为 600"
 }
 
 rule_count() {
@@ -396,21 +413,70 @@ detect_listen_addr() {
 
 # ==================== 核心逻辑 ====================
 
+remember_recovery() {
+    local kind=$1 backup=$2 file was_active=false was_enabled
+    for file in "$META_FILE" "$CONFIG_TOML"; do
+        if [[ -f "$file" ]] && ! cp -p "$file" "$backup/${file##*/}"; then
+            warn "无法备份 Realm 配置文件: $file"
+            return 1
+        fi
+    done
+    if realm_running; then was_active=true; fi
+    was_enabled=$(systemctl is-enabled "$SERVICE_NAME" 2>/dev/null) || true
+    _RECOVERY=("$kind" "$backup" "$was_active" "$was_enabled" "${@:3}")
+}
+
+restore_realm_config() {
+    local backup=$1 file snapshot staged
+    for file in "$META_FILE" "$CONFIG_TOML"; do
+        snapshot="$backup/${file##*/}"
+        if [[ -f "$snapshot" ]]; then
+            staged=$(mktemp "${file}.restore.XXXXXX") || return 1
+            _CLEANUP_FILES+=("$staged")
+            cp -p "$snapshot" "$staged" && mv -f "$staged" "$file" || return 1
+        else
+            rm -f "$file" || return 1
+        fi
+    done
+}
+
+restore_realm_state() {
+    local was_active=$1 was_enabled=$2 enabled
+    if [[ "$was_active" == "false" && -f "$SERVICE_FILE" ]]; then
+        systemctl stop "$SERVICE_NAME" || return 1
+    fi
+
+    enabled=$(systemctl is-enabled "$SERVICE_NAME" 2>/dev/null) || true
+    if [[ "$enabled" != "$was_enabled" ]]; then
+        case "$enabled" in
+            enabled|enabled-runtime) systemctl disable "$SERVICE_NAME" || return 1 ;;
+        esac
+        case "$was_enabled" in
+            enabled) systemctl enable "$SERVICE_NAME" || return 1 ;;
+            enabled-runtime) systemctl enable --runtime "$SERVICE_NAME" || return 1 ;;
+        esac
+    fi
+
+    if [[ "$was_active" == "true" ]]; then
+        activate_realm true "$(rule_count)" || return 1
+    fi
+}
+
 # 恢复期间忽略重复中断；失败备份移出清理清单，供手动恢复。
 rollback_pending() {
     local interrupted=${1:-false} kind=${_RECOVERY[0]:-} backup=${_RECOVERY[1]:-}
     local rc=0 i
     [[ -n "$kind" ]] || return 0
-    trap '' INT TERM
+    trap '' HUP INT TERM
     if [[ "$kind" == "rules" ]]; then
-        if ! cp -p "$backup" "$META_FILE"; then
-            warn "规则备份恢复失败"
+        if ! restore_realm_config "$backup"; then
+            warn "Realm 配置恢复失败"
             rc=1
-        elif ! reload_realm true; then
-            warn "规则已恢复，但 Realm 恢复启动失败"
+        elif ! restore_realm_state "${_RECOVERY[2]}" "${_RECOVERY[3]}"; then
+            warn "Realm 配置已恢复，服务状态恢复失败"
             rc=1
         fi
-    elif ! rollback_realm_install "$backup" "${_RECOVERY[2]}" "${_RECOVERY[3]}"; then
+    elif ! rollback_realm_install "$backup" "${_RECOVERY[@]:2}"; then
         rc=1
     fi
     if [[ "$rc" -ne 0 ]]; then
@@ -421,6 +487,7 @@ rollback_pending() {
     fi
     _RECOVERY=()
     if [[ "$interrupted" != "true" ]]; then
+        trap 'handle_signal 129' HUP
         trap 'handle_signal 130' INT
         trap 'handle_signal 143' TERM
     fi
@@ -428,9 +495,10 @@ rollback_pending() {
 }
 
 rollback_realm_install() {
-    local backup_dir=$1 had_bin=$2 had_service=$3
+    local backup_dir=$1 was_active=$2 was_enabled=$3 had_bin=$4 had_service=$5
     warn "Realm 更新失败，正在恢复旧版本..."
-    if ! systemctl stop "$SERVICE_NAME" >/dev/null 2>&1; then
+    if [[ -f "$SERVICE_FILE" || "$was_active" == "true" ]] \
+        && ! systemctl stop "$SERVICE_NAME" >/dev/null 2>&1; then
         warn "Realm 停止失败，未继续覆盖核心和服务文件"
         return 1
     fi
@@ -443,12 +511,16 @@ rollback_realm_install() {
     if [[ "$had_service" == "true" ]]; then
         cp -p "${backup_dir}/backup.realm.service" "$SERVICE_FILE" || return 1
     else
+        if [[ -f "$SERVICE_FILE" ]]; then
+            systemctl disable "$SERVICE_NAME" || return 1
+        fi
         rm -f "$SERVICE_FILE" || return 1
     fi
+    restore_realm_config "$backup_dir" || return 1
     systemctl daemon-reload >/dev/null 2>&1 || return 1
 
-    if [[ "$had_bin" == "true" ]] && [[ "$(rule_count)" -gt 0 ]]; then
-        reload_realm true || return 1
+    if [[ "$had_service" == "true" ]]; then
+        restore_realm_state "$was_active" "$was_enabled" || return 1
     fi
     info "已恢复更新前的 Realm"
 }
@@ -479,7 +551,7 @@ install_realm() {
         fi
     fi
 
-    tmp_dir=$(mktemp -d /tmp/realm_install.XXXXXX)
+    tmp_dir=$(mktemp -d /tmp/realm_install.XXXXXX) || err "无法创建安装临时目录"
     _CLEANUP_FILES+=("$tmp_dir")
 
     [[ -e "$local_archive" ]] || err "未找到 Realm v${REALM_VERSION} 安装包，请将 ${archive_name} 放到脚本目录或当前目录后重试"
@@ -501,13 +573,15 @@ install_realm() {
     local bin_path
     bin_path=$(find "$tmp_dir" -name "realm" -type f -perm -111 2>/dev/null | head -1)
     [[ -n "$bin_path" ]] || err "解压后未找到 realm 二进制"
-    chmod 755 "$bin_path"
+    chmod 755 "$bin_path" || err "无法设置 Realm 二进制权限"
 
     local candidate_ver
     candidate_ver=$("$bin_path" --version 2>/dev/null | grep -Eo '[0-9]+([.][0-9]+)+' | head -1 || true)
     [[ "$candidate_ver" == "$REALM_VERSION" ]] \
         || err "Realm 二进制验证失败（期望 v${REALM_VERSION}，实际 v${candidate_ver:-unknown}）"
 
+    mkdir -p "$CONFIG_DIR" || err "无法创建 Realm 配置目录"
+    validate_meta
     info "正在安装 Realm 并检查服务..."
     local had_bin=false had_service=false backup_dir
     backup_dir=$(mktemp -d "${CONFIG_DIR}/.realm-backup.XXXXXX") || err "无法创建 Realm 恢复备份目录"
@@ -527,7 +601,7 @@ install_realm() {
     _CLEANUP_FILES+=("$new_bin" "$new_service")
     install -m 755 "$bin_path" "$new_bin" || err "准备 Realm 二进制失败"
 
-    cat > "$new_service" <<EOF
+    cat > "$new_service" <<EOF || err "无法写入 Realm 服务文件"
 [Unit]
 Description=Realm Intranet Port Forwarding
 After=network-online.target
@@ -547,9 +621,10 @@ ProtectSystem=full
 [Install]
 WantedBy=multi-user.target
 EOF
-    chmod 644 "$new_service"
+    chmod 644 "$new_service" || err "无法设置 Realm 服务文件权限"
 
-    _RECOVERY=(install "$backup_dir" "$had_bin" "$had_service")
+    remember_recovery install "$backup_dir" "$had_bin" "$had_service" || return 1
+    init_meta
     if ! mv -f "$new_bin" "$REALM_BIN" || ! mv -f "$new_service" "$SERVICE_FILE"; then
         rollback_pending || true
         err "Realm 文件安装失败，已尝试回滚"
@@ -567,7 +642,11 @@ EOF
     fi
 
     _RECOVERY=()
-    info "realm v${REALM_VERSION} 已安装完成"
+    if [[ "$(rule_count)" -eq 0 ]]; then
+        info "Realm v${REALM_VERSION} 核心已安装，添加首条规则后启动服务。"
+    else
+        info "Realm v${REALM_VERSION} 已安装，服务运行中。"
+    fi
 }
 
 # 2. 配置生成
@@ -662,12 +741,9 @@ reload_realm() {
     count=$(rule_count)
 
     if [[ "$count" -eq 0 ]]; then
-        if realm_running; then
-            if ! systemctl stop "$SERVICE_NAME"; then
-                warn "realm 停止失败"
-                return 1
-            fi
-            [[ "$quiet" == "true" ]] || info "无转发规则，realm 已停止"
+        if ! systemctl stop "$SERVICE_NAME"; then
+            warn "realm 停止失败"
+            return 1
         fi
         if ! systemctl disable "$SERVICE_NAME" >/dev/null 2>&1; then
             warn "realm 取消开机启动失败"
@@ -681,15 +757,20 @@ reload_realm() {
         return 1
     fi
 
-    local ports
-    if ! ports=$(jq -r '.rules[].src_port | floor' "$META_FILE"); then
-        warn "无法读取待检查的 Realm 监听端口"
-        return 1
-    fi
-
     # 有规则, 确保开机自启
     if ! systemctl enable "$SERVICE_NAME" >/dev/null 2>&1; then
         warn "realm 设置开机启动失败"
+        return 1
+    fi
+
+    activate_realm "$quiet" "$count"
+}
+
+activate_realm() {
+    local quiet=$1 count=$2
+    local ports=""
+    if [[ "$count" -gt 0 ]] && ! ports=$(jq -r '.rules[].src_port | floor' "$META_FILE"); then
+        warn "无法读取待检查的 Realm 监听端口"
         return 1
     fi
 
@@ -740,6 +821,7 @@ check_source_port_available() {
 # 4. 添加转发规则
 add_forward() {
     CURRENT_ACTION="添加 realm 转发规则"
+    realm_installed || { warn "Realm 未安装，请先运行 fw-intranet install"; return 1; }
     local src_port=$1 dst_ip=$2 dst_port=$3 comment=${4:-""}
 
     validate_port "$src_port" "源端口" || return 1
@@ -756,15 +838,11 @@ add_forward() {
     # JSON 本身会转义引号，只需删除可破坏终端显示的控制字符。
     comment=$(printf '%s' "$comment" | LC_ALL=C tr -d '\000-\037\177')
 
-    local backup_file tmp_file
-    backup_file=$(mktemp "${META_FILE}.backup.XXXXXX") || { warn "无法创建规则备份"; return 1; }
-    _CLEANUP_FILES+=("$backup_file")
-    tmp_file=$(mktemp /tmp/fw_meta_new.XXXXXX) || { warn "无法创建规则临时文件"; return 1; }
+    local backup_dir tmp_file
+    backup_dir=$(mktemp -d "${CONFIG_DIR}/.rules-backup.XXXXXX") || { warn "无法创建规则备份"; return 1; }
+    _CLEANUP_FILES+=("$backup_dir")
+    tmp_file=$(mktemp "${META_FILE}.new.XXXXXX") || { warn "无法创建规则临时文件"; return 1; }
     _CLEANUP_FILES+=("$tmp_file")
-    if ! cp -p "$META_FILE" "$backup_file"; then
-        warn "无法备份当前规则"
-        return 1
-    fi
     if ! jq --argjson sp "$src_port" --arg di "$dst_ip" --argjson dp "$dst_port" --arg c "$comment" \
         '.rules += [{"src_port":$sp, "dst_ip":$di, "dst_port":$dp, "comment":$c}]' "$META_FILE" > "$tmp_file"; then
         warn "规则写入失败"
@@ -774,7 +852,7 @@ add_forward() {
         warn "规则文件替换失败"
         return 1
     fi
-    _RECOVERY=(rules "$backup_file")
+    remember_recovery rules "$backup_dir" || return 1
     if ! mv -f "$tmp_file" "$META_FILE"; then
         rollback_pending || true
         warn "规则文件替换失败"
@@ -808,15 +886,11 @@ delete_forward() {
         warn "源端口 ${src_port} 不存在"; return 1
     fi
 
-    local backup_file tmp_file
-    backup_file=$(mktemp "${META_FILE}.backup.XXXXXX") || { warn "无法创建规则备份"; return 1; }
-    _CLEANUP_FILES+=("$backup_file")
-    tmp_file=$(mktemp /tmp/fw_meta_new.XXXXXX) || { warn "无法创建规则临时文件"; return 1; }
+    local backup_dir tmp_file
+    backup_dir=$(mktemp -d "${CONFIG_DIR}/.rules-backup.XXXXXX") || { warn "无法创建规则备份"; return 1; }
+    _CLEANUP_FILES+=("$backup_dir")
+    tmp_file=$(mktemp "${META_FILE}.new.XXXXXX") || { warn "无法创建规则临时文件"; return 1; }
     _CLEANUP_FILES+=("$tmp_file")
-    if ! cp -p "$META_FILE" "$backup_file"; then
-        warn "无法备份当前规则"
-        return 1
-    fi
     if ! jq --argjson sp "$src_port" '.rules = [.rules[] | select(.src_port != $sp)]' "$META_FILE" > "$tmp_file"; then
         warn "规则写入失败"
         return 1
@@ -825,7 +899,7 @@ delete_forward() {
         warn "规则文件替换失败"
         return 1
     fi
-    _RECOVERY=(rules "$backup_file")
+    remember_recovery rules "$backup_dir" || return 1
     if ! mv -f "$tmp_file" "$META_FILE"; then
         rollback_pending || true
         warn "规则文件替换失败"
@@ -862,7 +936,7 @@ print_rule_table() {
 
 # 6. 查看所有配置
 show_all_configs() {
-    init_meta
+    validate_meta
     local count
     count=$(rule_count)
 
@@ -882,7 +956,7 @@ show_all_configs() {
 # 7. 测试转发规则
 test_forward_rule() {
     CURRENT_ACTION="测试 realm 转发规则"
-    init_meta
+    validate_meta
     local preset_port=${1:-}
 
     local count
@@ -966,6 +1040,8 @@ test_forward_rule() {
         echo -e " ${RED}✗ 本机无法连接目标 TCP ${remote}${PLAIN}"
     fi
 
+    echo " UDP 仅检查本机监听，转发回包需由客户端验证。"
+
     echo -e " ─────────────────────────────────────────────"
     [[ -n "$preset_port" ]] || pause_to_menu
     return 0
@@ -1017,7 +1093,7 @@ print_rule_preview() {
 menu_add() {
     echo -e "\n${BLUE}>>> 添加转发规则${PLAIN}\n"
     local src_port dst_ip dst_port comment="" confirm count
-    init_meta
+    validate_meta
 
     while true; do
         read -rp " 本机监听端口 (0 返回): " src_port || return 0
@@ -1069,7 +1145,7 @@ menu_add() {
     done
 
     echo
-    if ! add_forward "$src_port" "$dst_ip" "$dst_port" "$comment"; then
+    if ! with_realm_lock add_forward "$src_port" "$dst_ip" "$dst_port" "$comment"; then
         warn "添加失败，请查看上方信息"
     else
         local test_now
@@ -1082,6 +1158,7 @@ menu_add() {
 }
 
 menu_delete() {
+    validate_meta
     local count idx confirm rule target_port dst_ip dst_port comment
     count=$(rule_count)
 
@@ -1120,7 +1197,7 @@ menu_delete() {
         esac
     done
     echo
-    if ! delete_forward "$target_port"; then
+    if ! with_realm_lock delete_forward "$target_port"; then
         warn "删除失败，请查看上方信息"
     fi
     pause_to_menu
@@ -1146,15 +1223,20 @@ menu_status() {
 
     if realm_running; then
         echo -e " 状态: ${GREEN}● 运行中${PLAIN}"
-        local pid mem
-        pid=$(systemctl show -p MainPID "$SERVICE_NAME" 2>/dev/null | cut -d= -f2)
-        if [[ -n "$pid" && "$pid" != "0" ]]; then
-            mem=$(ps -p "$pid" -o rss= 2>/dev/null | awk '{printf "%.1f MB", $1/1024}')
-            echo -e " PID: ${pid}  内存: ${mem}"
+        local pid mem sockets
+        if pid=$(systemctl show -p MainPID --value "$SERVICE_NAME" 2>/dev/null) \
+            && [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
+            mem=$(awk '/^VmRSS:/ {printf "%.1f MB", $2/1024}' "/proc/$pid/status" 2>/dev/null || true)
+            echo " PID: ${pid}${mem:+  内存: ${mem}}"
+            if sockets=$(ss -H -ltnup 2>/dev/null); then
+                echo -e " ${DIM}监听端口:${PLAIN}"
+                awk -v pid="$pid" '$0 ~ ("pid=" pid "([,)]|$)") {print "   " $1 "  " $5; if (++n == 40) exit}' <<< "$sockets"
+            else
+                warn "无法读取监听端口"
+            fi
+        else
+            warn "无法读取 Realm 主进程 PID"
         fi
-        echo
-        echo -e " ${DIM}监听端口:${PLAIN}"
-        ss -H -ltnup 2>/dev/null | awk '/"realm-intranet"/ {print "   " $1 "  " $5}' | head -40 || true
     else
         echo -e " 状态: ${YELLOW}● 已停止${PLAIN}"
         echo
@@ -1167,8 +1249,11 @@ menu_status() {
 
 # ==================== 菜单 ====================
 menu() {
+    validate_meta
     CURRENT_ACTION="读取 fw-intranet 管理菜单"
-    clear
+    if [[ -t 1 && -n ${TERM:-} && $TERM != dumb ]]; then
+        clear 2>/dev/null || true
+    fi
     echo -e "========================================================================"
     echo -e "  FW 内网端口转发 · v${SCRIPT_VERSION}"
     echo -e "========================================================================"
@@ -1212,20 +1297,20 @@ menu() {
     choice=$(strip_cr "$choice")
 
     case $choice in
-        1) install_realm; read_prompt -rp " 按回车返回..." ;;
+        1) with_realm_lock install_realm || true; read_prompt -rp " 按回车返回..." ;;
         2)
             if ! realm_installed; then
                 warn "realm 未安装"
                 read_prompt -rp " 现在安装? [Y/n] " c
                 c=$(strip_cr "$c")
                 [[ "$c" =~ ^[nN] ]] && return
-                install_realm
+                with_realm_lock install_realm || return 0
             fi
             menu_add ;;
         3) test_forward_rule ;;
         4) menu_status; read_prompt -rp " 按回车返回..." ;;
         5) menu_delete ;;
-        6) uninstall_all ;;
+        6) with_realm_lock uninstall_all || true ;;
         0) exit 0 ;;
         *) warn "无效选项，请输入 0-6。"; pause_to_menu ;;
     esac
@@ -1257,29 +1342,27 @@ check_root
 check_platform
 check_deps
 sync_script
-init_meta
 
 if [[ $# -gt 0 ]]; then
     case "$1" in
-        install)   install_realm ;;
-        uninstall) uninstall_all ;;
+        install)   with_realm_lock install_realm ;;
+        uninstall) with_realm_lock uninstall_all ;;
         list|ls)   show_all_configs ;;
         status)    menu_status ;;
         add)
-            realm_installed || err "realm 未安装，请先: $0 install"
             [[ $# -ge 4 ]] || err "用法: $0 add <源端口> <目标IP> <目标端口> [备注]"
-            if ! add_forward "$2" "$3" "$4" "${5:-}"; then exit 1; fi
+            if ! with_realm_lock add_forward "$2" "$3" "$4" "${5:-}"; then exit 1; fi
             ;;
         del|delete|rm)
             [[ $# -ge 2 ]] || err "用法: $0 del <源端口>"
-            if ! delete_forward "$2"; then exit 1; fi
+            if ! with_realm_lock delete_forward "$2"; then exit 1; fi
             ;;
         *) err "未知命令: $1 ($0 help 查看帮助)" ;;
     esac
 else
     if ! realm_installed; then
         info "未检测到 Realm 核心，正在自动安装..."
-        install_realm
+        with_realm_lock install_realm
     fi
     while true; do
         menu
