@@ -24,7 +24,9 @@ import tempfile
 import threading
 import time
 
-VERSION = '1.0.2'
+VERSION = '1.0.7'
+VT_TB_OFFLINE = os.environ.get('VT_TB_OFFLINE') == 'true'
+OFFLINE_UPDATE_ERROR = '本地模式下无法在线更新。请上传新版 tb.sh 和配套的 traffic_balance.py'
 MIB = 1024 ** 2
 BASE = Path('/etc/traffic-balance')
 CONFIG = BASE / 'config.json'
@@ -847,7 +849,10 @@ def install():
     packages = missing_packages()
     if packages:
         print('正在安装依赖：'+', '.join(packages)+'。首次安装可能需要一些时间，下面显示实时进度。', flush=True)
-        run('apt-get', 'update', timeout=300, live=True)
+        try:
+            run('apt-get', 'update', timeout=300, live=True)
+        except Error as e:
+            print(f'APT 索引刷新失败：{e}。尝试使用现有索引安装。', file=sys.stderr, flush=True)
         run('apt-get', 'install', '-y', *packages, timeout=300, live=True)
     else:
         print('所需依赖已就绪，跳过 APT 下载。', flush=True)
@@ -878,16 +883,16 @@ def check_update():
         raise Error('安装文件缺失或异常；未更新，请检查安装')
 
 
-def wait_updated_service():
+def wait_started_service():
     deadline = time.monotonic()+45
     while time.monotonic() < deadline:
         if run('systemctl', 'show', SERVICE, '-p', 'ActiveState', '--value').strip() != 'active':
-            raise Error('更新后的后台任务未保持运行')
+            raise Error('后台任务未保持运行')
         state = validate_state(load_json(STATE))
         if state['mode'] == 'running' and state['next_check'] > 0:
             return
         time.sleep(.2)
-    raise Error('更新后的后台任务未在 45 秒内完成启动检查')
+    raise Error('后台任务未在 45 秒内完成启动检查')
 
 
 def run_update_candidate(candidate):
@@ -957,7 +962,7 @@ def apply_update():
             run('systemctl', 'daemon-reload')
             if resume:
                 run('systemctl', 'start', SERVICE)
-                wait_updated_service()
+                wait_started_service()
             elif state['mode'] == 'stopped':
                 run('systemctl', 'disable', SERVICE)
         except (Error, OSError, KeyboardInterrupt) as e:
@@ -989,6 +994,9 @@ def apply_update():
 
 
 def online_update():
+    if VT_TB_OFFLINE:
+        raise Error(OFFLINE_UPDATE_ERROR)
+
     # Discover version + digest only from official HTTPS endpoints; never execute
     # a downloaded shell launcher. Mirrors may serve only the pinned payload.
     manifest_urls = [
@@ -1344,6 +1352,27 @@ def start_task():
     control('running')
 
 
+def restore_failed_start(previous_mode):
+    errors = []
+    for action in ('stop', 'disable'):
+        try:
+            run('systemctl', action, SERVICE)
+        except Error as e:
+            errors.append(f'{action}: {e}')
+    try:
+        with locked():
+            state = validate_state(load_json(STATE))
+            recover(state)
+            mode = 'paused' if previous_mode == 'paused' else 'stopped'
+            state.update(mode=mode, reason='启动失败，保留当日记录', next_check=0)
+            atomic_json(STATE, state)
+    except (Error, OSError) as e:
+        errors.append(str(e))
+    if errors:
+        return '恢复未完成：' + '；'.join(errors)
+    return '任务已停止并关闭开机启动，配置与流量记录已保留'
+
+
 def control(mode):
     if mode == 'running':
         validate_config(load_json(CONFIG))
@@ -1363,11 +1392,18 @@ def control(mode):
     except (Error, OSError):
         print('任务已停止并关闭开机启动，但设置未完成。请修复提示中的问题后重新启动。')
         raise
-    if mode != 'stopped':
-        run('systemctl', 'enable', SERVICE)
-        if mode == 'running':
+    if mode == 'running':
+        try:
             run('systemctl', 'start', SERVICE)
+            wait_started_service()
+            run('systemctl', 'enable', SERVICE)
             run('systemctl', 'is-active', SERVICE)
+        except (Error, KeyboardInterrupt) as e:
+            detail = str(e) or '操作已中断'
+            outcome = restore_failed_start(current['mode'])
+            raise Error(f'启动任务失败：{detail}。{outcome}') from e
+    elif mode == 'paused':
+        run('systemctl', 'enable', SERVICE)
     print({'running': '任务已启动，先检查统计并随机等待。',
            'paused': '任务已暂停；选择 2 启动，保留当日记录。',
            'stopped': '任务已停止并关闭开机启动；保留配置与当日记录。'}[mode])
@@ -1549,7 +1585,8 @@ def menu():
                     label = '记录需要检查'
                     print(f'任务记录异常：{e}；请选择 2 停止或 3 查看检查。')
             action = '停止' if mode == 'running' or label == '记录需要检查' else '启动'
-            choice = ask(f'\n状态：{label}\n1 配置  2 {action}  3 日志  4 更新  0 退出\n选择')
+            update = '更新（需联网）' if VT_TB_OFFLINE else '更新'
+            choice = ask(f'\n状态：{label}\n1 配置  2 {action}  3 日志  4 {update}  0 退出\n选择')
             if choice == '1':
                 with locked(UPDATE_LOCK):
                     configure()
@@ -1592,6 +1629,9 @@ def main():
     parser.add_argument('--check-update', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--apply-update', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.update and VT_TB_OFFLINE:
+        print(OFFLINE_UPDATE_ERROR, file=sys.stderr)
+        return 1
     try:
         platform_check()
         os.umask(0o077)

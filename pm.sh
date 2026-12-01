@@ -2,7 +2,6 @@
 
 # ==============================================================================
 # Linux 端口流量管理脚本 (Port Monitor & Shaper)
-# 版本: v1.0.0 (首版基线)
 # ==============================================================================
 
 # --- 全局配置 ---
@@ -19,7 +18,8 @@ LOCK_FILE="/var/run/pm.lock"
 CRON_LOCK_FILE="/var/run/pm_cron.lock"
 LOG_FILE="/var/log/port_monitor.log"
 WORKER_PUSH_URL_PATTERN='^https?://[^/?#]+/api/push([?#].*)?$'
-SCRIPT_VERSION="1.0.0"
+SCRIPT_VERSION="1.1.1"
+PM_OFFLINE=${VT_PM_OFFLINE:-false}
 # 首版支持的配置结构；保留原编号，防止把旧数据误认成当前格式。
 CURRENT_CONFIG_VERSION=6
 # 编辑会话标记；真正的互斥由 CRON_LOCK_FILE 上的 flock 保证，不依赖此文件是否存在。
@@ -40,21 +40,39 @@ SCRIPT_PATH=$(readlink -f "$0" 2>/dev/null)
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[0;33m'
-BLUE='\033[0;34m'
+BLUE='\033[1;36m'
 PLAIN='\033[0m'
+if [[ ! -t 1 || -z ${TERM:-} || $TERM == dumb || $TERM == *-mono || ${NO_COLOR+x} ]]; then
+    RED='' GREEN='' YELLOW='' BLUE='' PLAIN=''
+fi
 TG_DIVIDER="━━━━━━━━━━━━━━"
-UI_DIVIDER="=============================================================================="
-UI_SEPARATOR="------------------------------------------------------------------------------"
+UI_DIVIDER="${BLUE}--------------------------------${PLAIN}"
+UI_SEPARATOR="--------------------------------"
+
+clear_menu() {
+    if [[ -t 1 && -n ${TERM:-} && $TERM != dumb ]]; then
+        clear 2>/dev/null || true
+    fi
+}
+
+display_field() {
+    local LC_ALL=C.UTF-8 value limit=$2
+    value=${1//[[:cntrl:]]/ }
+    if (( limit > 0 && ${#value} > limit )); then
+        printf '%s…' "${value:0:limit-1}"
+    else
+        printf '%s' "$value"
+    fi
+}
 
 pm_error() {
     local message="$*"
     local line="$(date '+%Y-%m-%d %H:%M:%S') [ERROR] ${message}"
-    if ! printf '%s\n' "$line" >> "$LOG_FILE" 2>/dev/null; then
+    if ! { printf '%s\n' "$line" >> "$LOG_FILE"; } 2>/dev/null; then
         command -v logger >/dev/null 2>&1 && logger -t port-monitor -- "$message" 2>/dev/null || true
         printf '%s\n' "$line" >&2
-    fi
-    if [ -t 2 ]; then
-        echo -e "${RED}❌ ${message}${PLAIN}" >&2
+    elif [ "$_BACKGROUND_MODE" != true ]; then
+        printf '%b%s%b\n' "$RED" "错误：$message" "$PLAIN" >&2
     fi
 }
 
@@ -81,7 +99,7 @@ rotate_pm_log() {
 
 # --- 临时资源清理 ---
 _CLEANUP_FILES=()
-_IS_MENU_MODE=false
+_BACKGROUND_MODE=false
 _CONNECTION_SNAPSHOT_FILE=""
 _UNIQUE_CONNECTION_SNAPSHOT_FILE=""
 _CONNECTION_SNAPSHOT_TS=0
@@ -117,8 +135,6 @@ _ensure_connection_snapshot() {
     local snapshot_file
     snapshot_file=$(mktemp) || return 1
     _CLEANUP_FILES+=("$snapshot_file")
-    _CONNECTION_SNAPSHOT_FILE="$snapshot_file"
-
     ss -Hnt state established 2>/dev/null | awk '
         function endpoint_port(value) {
             sub(/^.*:/, "", value)
@@ -139,26 +155,23 @@ _ensure_connection_snapshot() {
             }
         }
     ' > "$snapshot_file"
-    local ss_status=${PIPESTATUS[0]}
-    if [ "$ss_status" -ne 0 ]; then
-        : > "$snapshot_file"
-        _CONNECTION_SNAPSHOT_TS=0
-        return 1
-    fi
-    _CONNECTION_SNAPSHOT_TS=$(date +%s)
+    local -a snapshot_status=("${PIPESTATUS[@]}")
+    [[ ${snapshot_status[0]} == 0 && ${snapshot_status[1]} == 0 ]] || return 1
+    _CONNECTION_SNAPSHOT_TS=$(date +%s) || return 1
+    _CONNECTION_SNAPSHOT_FILE="$snapshot_file"
 }
 
 _ensure_unique_connection_snapshot() {
     if [ -n "$_UNIQUE_CONNECTION_SNAPSHOT_FILE" ] && [ -f "$_UNIQUE_CONNECTION_SNAPSHOT_FILE" ]; then
         return 0
     fi
-    _ensure_connection_snapshot || true
+    _ensure_connection_snapshot || return 1
 
     local unique_file
     unique_file=$(mktemp) || return 1
     _CLEANUP_FILES+=("$unique_file")
+    sort -t $'\t' -k1,1n -k2,2 -u "$_CONNECTION_SNAPSHOT_FILE" > "$unique_file" 2>/dev/null || return 1
     _UNIQUE_CONNECTION_SNAPSHOT_FILE="$unique_file"
-    sort -t $'\t' -k1,1n -k2,2 -u "$_CONNECTION_SNAPSHOT_FILE" > "$unique_file" 2>/dev/null || : > "$unique_file"
 }
 
 # --- 输入清洗 ---
@@ -176,6 +189,16 @@ read_prompt() {
 }
 
 strip_cr() { echo "${1//$'\r'/}"; }
+
+bounded_number() {
+    local value=$1 max=$2
+    [[ $value =~ ^[0-9]+$ ]] || return 1
+    value=${value#"${value%%[!0]*}"}
+    [[ -n $value && ${#value} -le ${#max} ]] || return 1
+    value=$((10#$value))
+    (( value <= max )) || return 1
+    printf '%s\n' "$value"
+}
 
 read_pm_field() {
     local field_name=$1 field_prompt=$2 field_value back=/back
@@ -221,6 +244,7 @@ validate_script_candidate() {
     local version
     [ -s "$file" ] || return 1
     head -n 1 "$file" | grep -qx '#!/bin/bash' || return 1
+    grep -Fxq 'SHORTCUT_NAME="pm"' "$file" || return 1
     grep -q '^SCRIPT_VERSION="' "$file" || return 1
     version=$(grep '^SCRIPT_VERSION=' "$file" | head -1 | cut -d'"' -f2)
     [[ "$version" =~ ^[0-9]+([.][0-9]+)*$ ]] || return 1
@@ -389,50 +413,49 @@ check_root() {
     fi
 }
 
-# 安装快捷命令：先下载并校验，下载失败时才尝试使用本地脚本。
+# 优先使用当前本地脚本；管道启动才从发布地址下载快捷命令。
 install_shortcut() {
     # 后台监控、接入查询或已经从安装路径启动时，不重复安装。
     [[ "$1" == "--monitor" || "$1" == "--ipl" ]] && return
-    [[ "$0" == "$INSTALL_PATH" ]] && return
-    
-    echo -e "${YELLOW}正在初始化系统环境...${PLAIN}"
-    
-    # 下载到临时文件, 校验成功后再覆盖, 防止中途断网损坏已有脚本
-    local tmp_dl
+    [[ "$SCRIPT_PATH" == "$INSTALL_PATH" ]] && return
+
+    local tmp_dl candidate_version installed_version
     tmp_dl=$(mktemp "${INSTALL_PATH}.install.XXXXXX") || {
         echo -e "${RED}无法创建快捷命令安装临时文件。${PLAIN}" >&2
         return 1
     }
-    
-    # 校验下载文件的格式、版本字段和 Bash 语法。
-    if curl -fL --progress-bar -o "$tmp_dl" --connect-timeout 8 --max-time 15 "$(fresh_script_url)" \
-        && validate_script_candidate "$tmp_dl"; then
-        if ! chmod 755 "$tmp_dl" || ! mv -f "$tmp_dl" "$INSTALL_PATH"; then
-            echo -e "${RED}快捷命令安装失败，现有文件未被覆盖。${PLAIN}" >&2
+    _CLEANUP_FILES+=("$tmp_dl")
+    if [[ -f "$SCRIPT_PATH" ]]; then
+        cp -- "$SCRIPT_PATH" "$tmp_dl" || { pm_error "无法读取本地 PM 脚本"; return 1; }
+    elif [[ $PM_OFFLINE == true ]]; then
+        pm_error "本地模式请先上传 pm.sh，再用 Bash 运行"
+        return 1
+    elif ! curl -fL --progress-bar -o "$tmp_dl" --connect-timeout 8 --max-time 15 "$(fresh_script_url)"; then
+        pm_error "无法下载 PM，请上传 pm.sh 后重试"
+        return 1
+    fi
+    if ! validate_script_candidate "$tmp_dl"; then
+        pm_error "PM 脚本校验失败，现有命令未改动"
+        return 1
+    fi
+    if [[ -e "$INSTALL_PATH" || -L "$INSTALL_PATH" ]]; then
+        if ! validate_script_candidate "$INSTALL_PATH"; then
+            pm_error "无法确认 $INSTALL_PATH 属于 PM，已保留原文件"
             return 1
         fi
-        echo -e "${GREEN}安装成功! 快捷指令: $SHORTCUT_NAME${PLAIN}"
-        echo -e "${GREEN}正在启动管理面板...${PLAIN}"
-        sleep 1
-        # 移交控制权给安装好的脚本
-        exec "$INSTALL_PATH" "$@"
-    else
-        # 降级策略：本地复制 (仅当本地文件存在且非管道运行时)
-        if [ -n "$SCRIPT_PATH" ] && [ -f "$SCRIPT_PATH" ] \
-            && validate_script_candidate "$SCRIPT_PATH"; then
-            echo -e "${YELLOW}网络下载失败，尝试本地安装...${PLAIN}"
-            if ! cp "$SCRIPT_PATH" "$tmp_dl" || ! chmod 755 "$tmp_dl" \
-                || ! mv -f "$tmp_dl" "$INSTALL_PATH"; then
-                echo -e "${RED}快捷命令本地安装失败，现有文件未被覆盖。${PLAIN}" >&2
-                return 1
-            fi
-            exec "$INSTALL_PATH" "$@"
-        else
-            rm -f "$tmp_dl"
-            echo -e "${RED}无法安装快捷指令；后台任务依赖 ${INSTALL_PATH}，本次安装已停止。${PLAIN}" >&2
+        candidate_version=$(grep '^SCRIPT_VERSION=' "$tmp_dl" | head -1 | cut -d'"' -f2)
+        installed_version=$(grep '^SCRIPT_VERSION=' "$INSTALL_PATH" | head -1 | cut -d'"' -f2)
+        if version_is_older "$candidate_version" "$installed_version"; then
+            pm_error "拒绝将 PM 从 v$installed_version 降级到 v$candidate_version"
             return 1
         fi
     fi
+    if ! chmod 755 "$tmp_dl" || ! mv -fT -- "$tmp_dl" "$INSTALL_PATH"; then
+        pm_error "快捷命令安装失败，现有命令未改动"
+        return 1
+    fi
+    printf '已安装 PM 快捷命令。\n'
+    exec "$INSTALL_PATH" "$@"
 }
 
 get_iface() {
@@ -565,6 +588,19 @@ read_kernel_counters() {
                   $values["cnt_in_" + .] != null and $values["cnt_out_" + .] != null))
           then $counters | map("\(.name)\t\(.bytes)") | join("\n")
           else error("Missing or invalid port counters") end
+    ' <<< "$snapshot" 2>/dev/null
+}
+
+read_blocked_ports() {
+    local snapshot
+    snapshot=$(nft -j list set $NFT_TABLE blocked_ports 2>/dev/null) || return 1
+    jq -er '
+        if (.nftables | type) != "array" then error("invalid nftables output") else . end
+        | [.nftables[] | .set? | select(.name == "blocked_ports")] as $sets
+        | if ($sets | length) != 1 then error("missing or duplicate blocked_ports")
+          else $sets[0] | if has("elem") then .elem else [] end end
+        | if type == "array" and all(.[]; type == "number" and . == floor and . >= 1 and . <= 65535)
+          then map(tostring) | join("\n") else error("invalid blocked port") end
     ' <<< "$snapshot" 2>/dev/null
 }
 
@@ -848,7 +884,11 @@ reload_all_rules() {
     if ! jq -e '.nftables | type == "array"' <<< "$snapshot" >/dev/null 2>&1; then
         pm_error "Nftables 规则格式无效"; return 1
     fi
-    blocked_before=$(jq -r '.nftables[] | select(.set.name == "blocked_ports") | .set.elem[]? | tostring' <<< "$snapshot") || return 1
+    if (($#)); then
+        blocked_before=$1
+    else
+        blocked_before=$(jq -r '.nftables[] | select(.set.name == "blocked_ports") | .set.elem[]? | tostring' <<< "$snapshot") || return 1
+    fi
     rules_file=$(mktemp) || { pm_error "无法创建 Nftables 重载文件"; return 1; }
     _CLEANUP_FILES+=("$rules_file")
     _write_nft_base_rules > "$rules_file" || return 1
@@ -1320,11 +1360,9 @@ push_to_worker() {
     # 一次 jq 完成按端口去重、计数和 50 条上传上限，避免 Bash 大字符串反复拼接。
     online_json='{}'
     if [ -n "$push_ports" ]; then
-        _ensure_unique_connection_snapshot || true
-        if [ "$_CONNECTION_SNAPSHOT_TS" -gt 0 ] 2>/dev/null; then
-            scan_ts=$_CONNECTION_SNAPSHOT_TS
-        fi
-        online_json=$(jq -Rn -c --argjson monitored_ports "$push_ports_json" --argjson scan_ts "$scan_ts" '
+        _ensure_unique_connection_snapshot || { pm_error "无法读取当前 TCP 连接，云端推送已跳过"; return 1; }
+        scan_ts=$_CONNECTION_SNAPSHOT_TS
+        if ! online_json=$(jq -Rn -c --argjson monitored_ports "$push_ports_json" --argjson scan_ts "$scan_ts" '
             ($monitored_ports | reduce .[] as $port ({}; .[$port] = true)) as $monitored |
             [inputs
              | split("\t")
@@ -1339,9 +1377,11 @@ push_to_worker() {
                     updated_at: $scan_ts,
                     truncated: (($ips | length) > 50)
                   })
-        ' < "$_UNIQUE_CONNECTION_SNAPSHOT_FILE")
+        ' < "$_UNIQUE_CONNECTION_SNAPSHOT_FILE"); then
+            pm_error "无法汇总当前 TCP 连接，云端推送已跳过"
+            return 1
+        fi
     fi
-    [ -z "$online_json" ] && online_json='{}'
 
     # 运行状态先汇总成对象，再一次性合并到 payload，端口数增加时不再线性启动 jq。
     if ! runtime_json=$(
@@ -1463,7 +1503,7 @@ ${TG_DIVIDER}
 # 从 ss 输出中提取端口的独立对端 IP（去重、清洗 IPv4-mapped）
 _sentinel_scan_ips() {
     local port=$1
-    _ensure_unique_connection_snapshot || true
+    _ensure_unique_connection_snapshot || return 1
     awk -F '\t' -v port="$port" '$1 == port {print $2}' "$_UNIQUE_CONNECTION_SNAPSHOT_FILE" 2>/dev/null
 }
 
@@ -1769,7 +1809,7 @@ configure_ip_sentinel() {
         local act_str="仅报警"
         [ "$ip_act" = "block" ] && act_str="${RED}自动阻断${PLAIN}"
 
-        clear
+        clear_menu
         echo -e "$UI_DIVIDER"
         echo -e " 接入监控 (IP Sentinel) - 端口 $port"
         echo -e "$UI_DIVIDER"
@@ -2083,7 +2123,12 @@ cron_task() {
 
     # --- 阶段三：执行策略 (Quota Check / Reset) ---
     # [PERF] 循环外缓存
-    local blocked_ports_str=" $(nft -j list set $NFT_TABLE blocked_ports 2>/dev/null | jq -r '[ .nftables[] | select(.set) | .set.elem[]? ] | map(tostring) | join(" ")') "
+    local blocked_ports blocked_ports_str
+    if ! blocked_ports=$(read_blocked_ports); then
+        pm_error "无法读取封禁状态，本轮配额检查已停止，现有封禁保留"
+        return 1
+    fi
+    blocked_ports_str=" ${blocked_ports//$'\n'/ } "
     local thresholds
     thresholds=$(jq -r '((.telegram.thresholds // [50,80,100]) + [100]) | unique | .[]' <<< "$tmp_json" | sort -rn)
     local current_utc_day=$((current_ts / 86400))
@@ -2264,8 +2309,7 @@ _update_monitor_cron() {
 }
 
 setup_cron() {
-    _update_monitor_cron install || return 1
-    echo -e "${GREEN}后台运行日志: $LOG_FILE${PLAIN}"
+    _update_monitor_cron install
 }
 
 # ==============================================================================
@@ -2350,11 +2394,12 @@ push_status_text() {
 show_main_menu() {
     start_edit_lock || exit 1
 
-    clear
+    clear_menu
+    echo -e "\n${BLUE}端口流量管理 · PM v${SCRIPT_VERSION}${PLAIN}"
     echo -e "$UI_DIVIDER"
-    echo -e "  Linux 端口流量管理 v${SCRIPT_VERSION}"
-    echo -e "  每分钟采样 · 编辑期间后台任务暂停"
-    echo -e "$UI_DIVIDER"
+    if [[ -f /etc/debian_version && -d /run/systemd/system ]] && ! systemctl is-active --quiet cron.service; then
+        printf '%b%s%b\n' "$YELLOW" ' 系统 Cron 尚未运行，PM 暂停定时采样。' "$PLAIN"
+    fi
 
     local port_list=()
     local i=1
@@ -2383,17 +2428,10 @@ show_main_menu() {
     done < "$menu_file"
     rm -f "$menu_file"
 
-    local blocked_json blocked_ports blocked_port blocked_key blocked_known=true
+    local blocked_ports blocked_port blocked_key blocked_known=true
     local -A menu_blocked=()
     if [ "${#menu_ports[@]}" -gt 0 ]; then
-        if ! blocked_json=$(nft -j list set $NFT_TABLE blocked_ports 2>/dev/null) \
-            || ! blocked_ports=$(jq -er '
-                if (.nftables | type) != "array" or
-                   (any(.nftables[]; .set.name? == "blocked_ports") | not) then error("missing set")
-                else [.nftables[] | select(.set.name? == "blocked_ports") | (.set.elem // [])[]]
-                     | if all(.[]; type == "number" and . == floor and . >= 1 and . <= 65535)
-                       then map(tostring) | join("\n") else error("invalid elements") end end
-            ' <<< "$blocked_json"); then
+        if ! blocked_ports=$(read_blocked_ports); then
             blocked_known=false
             pm_error "无法读取封禁状态，未按未封禁处理"
         else
@@ -2470,15 +2508,16 @@ show_main_menu() {
 
         local group_str=""
         if [ -n "$gid" ] && [ "$gid" != "null" ]; then
-            group_str=" · 分组 ${gid}"
+            group_str="分组 $(display_field "$gid" 12) · "
         fi
-        [ -z "$comment" ] && comment="未设置"
 
         [ "$i" -gt 1 ] && echo
-        printf " [%d] %s · %s%s · 用户 %s\n" \
-            "$i" "$port" "$mode_str" "$group_str" "$comment"
-        printf "     流量 %s%s · 突发 %b\n" \
-            "$quota_str" "$reset_str" "$limit_str"
+        printf ' [%d] %s · %s\n' "$i" "$port" "$mode_str"
+        if [[ -n "$comment" ]]; then
+            printf '     用户 %s\n' "$(display_field "$comment" 16)"
+        fi
+        printf '     %s流量 %s%s\n' "$group_str" "$quota_str" "$reset_str"
+        printf '     突发限速 %b\n' "$limit_str"
         
         port_list[$i]=$port
         i=$((i + 1))
@@ -2487,23 +2526,19 @@ show_main_menu() {
         echo -e " 暂无监控端口"
     fi
     echo -e "$UI_SEPARATOR"
-    echo -e " 提示：分组端口显示组内合计流量。\n"
-
-    local tg_status=$(telegram_status_text)
-    local push_status=$(push_status_text)
-
-    echo -e " 1. 添加 监控端口 (服务扫描)"
-    echo -e " 2. 配置 端口 (修改/分组/保护/重置)"
-    echo -e " 3. 删除 监控端口"
-    echo -e " 4. 通知与推送 [TG: $tg_status] [CF: $push_status]"
-    echo -e " 5. 更新 脚本"
-    echo -e " 6. ${RED}卸载 脚本${PLAIN}"
-    echo -e " 0. 退出"
-    echo -e "$UI_DIVIDER"
+    printf '%b\n' " 1. ${GREEN}添加监控端口${PLAIN}" \
+        ' 2. 配置端口' ' 3. 删除监控端口' ' 4. 通知与推送'
+    if [[ $PM_OFFLINE == true ]]; then
+        printf '%s\n' ' 5. 更新脚本（需联网）'
+    else
+        printf '%s\n' ' 5. 更新脚本'
+    fi
+    printf '%b\n' " 6. ${RED}卸载 PM${PLAIN}" ' 0. 返回'
     stop_edit_lock
+    local choice reply
     read_prompt -r -p "请选择: " choice
     choice=$(strip_cr "$choice")
-    
+
     case $choice in
         1) _run_edit_action add_port_flow ;;
         2) _run_edit_action config_port_menu "${port_list[@]}" ;;
@@ -2512,8 +2547,11 @@ show_main_menu() {
         5) _run_edit_action update_script ;;
         6) _run_edit_action uninstall_script ;;
         0) stop_edit_lock; exit 0 ;;
-        *) echo -e "${RED}无效选项，请输入 0-6。${PLAIN}"; read_prompt -r -p "按回车返回..." _menu_reply ;;
+        *) echo -e "${RED}无效选项，请输入 0-6。${PLAIN}"; read_prompt -r -p "按回车返回..." reply ;;
     esac
+    if (( $? != 0 )) && [[ -t 0 ]]; then
+        read_prompt -r -p '按回车返回...' reply
+    fi
 }
 
 add_port_flow() {
@@ -2548,21 +2586,22 @@ add_port_flow() {
     echo -e "$UI_DIVIDER"
     read_prompt -r -p "请选择: " sel
     sel=$(strip_cr "$sel")
-    local target_port=""
-    if [ "$sel" == "0" ]; then return; fi
-    if [[ "$sel" =~ ^[0-9]+$ ]] && [ -n "${map_ports[$sel]}" ]; then
-        target_port=${map_ports[$sel]}
-    elif [ "$sel" == "m" ] || [ "$sel" == "M" ]; then
+    local target_port index
+    if [[ "$sel" =~ ^0+$ ]]; then return 0; fi
+    if [[ "$sel" == [mM] ]]; then
         read_prompt -r -p "请输入端口号（0 返回主菜单）: " target_port
         target_port=$(strip_cr "$target_port")
-        [ "$target_port" != 0 ] || return 0
+        [[ ! "$target_port" =~ ^0+$ ]] || return 0
+    elif index=$(bounded_number "$sel" "$((idx - 1))"); then
+        target_port=${map_ports[$index]}
     else
-        return
+        pm_error "无效序号，请按列表选择"
+        return 1
     fi
-    if [[ ! "$target_port" =~ ^[0-9]+$ ]] || [ "$target_port" -lt 1 ] || [ "$target_port" -gt 65535 ]; then
-        echo -e "${RED}无效端口${PLAIN}"; sleep 1; return
+    if ! target_port=$(bounded_number "$target_port" 65535); then
+        pm_error "端口必须是 1 至 65535 的整数"
+        return 1
     fi
-    target_port=$((10#$target_port))
     if jq -e --argjson port "$target_port" '.ports | keys | any(tonumber == $port)' "$CONFIG_FILE" >/dev/null; then
         echo -e "${RED}该端口已在监控列表中，原配置和用量保持不变。${PLAIN}"
         sleep 1
@@ -2631,13 +2670,12 @@ add_port_flow() {
             rm -f "$STATE_DIR/${target_port}.txt"
             local rollback_tmp=$(mktemp)
             if jq --arg p "$target_port" 'del(.ports[$p])' "$CONFIG_FILE" > "$rollback_tmp" \
-                && safe_write_config_from_file "$rollback_tmp"; then
-                reload_all_rules || pm_error "添加失败后的规则回滚不完整，请立即检查"
+                && safe_write_config_from_file "$rollback_tmp" && reload_all_rules; then
+                echo -e "${RED}添加失败，原配置与规则已恢复。${PLAIN}"
             else
-                pm_error "端口 ${target_port} 配置回滚失败，请立即检查"
+                pm_error "端口 ${target_port} 添加失败且回滚不完整，请检查 ${LOG_FILE}"
             fi
             rm -f "$rollback_tmp"
-            echo -e "${RED}添加失败，配置已回滚；详情请查看 ${LOG_FILE}。${PLAIN}"
             sleep 2
             return 1
         fi
@@ -2650,16 +2688,17 @@ add_port_flow() {
 
 config_port_menu() {
     local arr=("$@")
+    local id
     stop_edit_lock
     echo
     read_prompt -r -p "请输入要配置的端口 ID（0 返回）: " id
     id=$(strip_cr "$id")
-    [ "$id" = "0" ] && return
-    if [[ ! "$id" =~ ^[0-9]+$ ]] || [ "$id" -le 0 ]; then
-        echo -e "${RED}无效 ID。${PLAIN}"; sleep 1; return
+    [[ ! "$id" =~ ^0+$ ]] || return 0
+    if ! id=$(bounded_number "$id" "${#arr[@]}"); then
+        pm_error "无效序号，请按监控列表选择"
+        return 1
     fi
     local port=${arr[$((id-1))]}
-    if [ -z "$port" ]; then echo -e "${RED}无效 ID。${PLAIN}"; sleep 1; return; fi
     
     while true; do
         stop_edit_lock
@@ -2672,8 +2711,6 @@ config_port_menu() {
         local quota=$(echo "$conf" | jq -r '.quota_gb')
         local mode=$(echo "$conf" | jq -r '.quota_mode')
         local gid=$(echo "$conf" | jq -r '.group_id // empty')
-        local gid_display="$gid"
-        [ -z "$gid_display" ] && gid_display="${YELLOW}无 (独立)${PLAIN}"
         
         local dyn_conf=$(echo "$conf" | jq '.dyn_limit')
         local dyn_enable=$(echo "$dyn_conf" | jq -r '.enable // false')
@@ -2682,13 +2719,13 @@ config_port_menu() {
         local ip_enable=$(echo "$conf" | jq -r '.ip_limit.enable // false')
         local ip_max=$(echo "$conf" | jq -r '.ip_limit.max_ips // 3')
         
-        clear
+        clear_menu
         echo -e "$UI_DIVIDER"
         echo -e " 当前配置: [$id]  $port"
         echo -e "$UI_DIVIDER"
         echo -e " 流量配额: $quota GB"
-        echo -e " 用户:     $([ -n "$comment" ] && echo "$comment" || echo "${YELLOW}未设置${PLAIN}")"
-        echo -e " 流量分组: $gid_display"
+        printf ' 用户     %s\n' "$(display_field "${comment:-未设置}" 0)"
+        printf ' 流量分组 %s\n' "$(display_field "${gid:-无（独立）}" 0)"
         echo -e " 计费模式: $([ "$mode" == "out_only" ] && echo "仅出站" || echo "双向")"
         echo -e " 突发限速: $([ "$dyn_enable" == "true" ] && echo "${GREEN}已接入${PLAIN}" || echo "${YELLOW}未接入${PLAIN}")"
         [ "$dyn_enable" == "true" ] && echo -e " 固定策略: >${BURST_TRIGGER_MBPS} Mbps ${BURST_TRIGGER_MINUTES}分钟 → ${BURST_LIMIT_MBPS} Mbps ${BURST_DURATION_MINUTES}分钟"
@@ -2768,18 +2805,14 @@ config_port_menu() {
                        reset_ports=$(jq -r --arg g "$gid" '.ports | to_entries[] | select(.value.group_id == $g) | .key' "$CONFIG_FILE")
                    fi
                    local reset_failed=false reset_port reset_now=$(date +%s)
-                   local reset_snapshot reset_blocked_json reset_blocked
+                   local reset_snapshot reset_blocked
                    if ! reset_snapshot=$(read_kernel_counters) \
-                       || ! reset_blocked_json=$(nft -j list set $NFT_TABLE blocked_ports 2>/dev/null) \
-                       || ! reset_blocked=$(jq -er '
-                           if (.nftables | type) != "array" then error("Invalid blocked set") else . end
-                           | [.nftables[] | select(.set) | .set.elem[]?] | map(tostring) | join(" ")
-                       ' <<< "$reset_blocked_json"); then
+                       || ! reset_blocked=$(read_blocked_ports); then
                        pm_error "无法读取完整计数或封禁状态，手动清零已停止"
                        echo -e "${RED}读取失败，原统计数据保持不变。${PLAIN}"
                        rm -f "$tmp"; sleep 1; continue
                    fi
-                   reset_blocked=" $reset_blocked "
+                   reset_blocked=" ${reset_blocked//$'\n'/ } "
                    local -A reset_counters=()
                    local counter_name counter_bytes
                    while IFS=$'\t' read -r counter_name counter_bytes; do
@@ -3014,13 +3047,18 @@ configure_burst_limit() {
     fi
 
     pm_error "端口 ${port} 的突发限速规则更新失败，正在恢复"
-    safe_write_config "$old_config" || pm_error "突发限速配置恢复失败"
+    if ! safe_write_config "$old_config"; then
+        pm_error "突发限速配置恢复失败，请检查 ${LOG_FILE}"
+        return 1
+    fi
     s_high_seconds=$old_high; s_is_punished=$old_punished; s_punish_end_ts=$old_end
     s_punish_notified=$old_punish_notified; s_recover_notified=$old_recover_notified
     s_rules_dirty=$old_dirty; s_pending_qos_notice=$old_notice
-    _save_port_state "$port" || pm_error "突发限速状态恢复失败"
-    apply_port_rules "$port" || pm_error "原突发限速规则恢复失败"
-    echo -e "${RED}操作失败，原配置已恢复。${PLAIN}"
+    if _save_port_state "$port" && apply_port_rules "$port"; then
+        echo -e "${RED}操作失败，原配置与规则已恢复。${PLAIN}"
+    else
+        pm_error "突发限速配置已恢复，运行状态或规则恢复不完整，请检查 ${LOG_FILE}"
+    fi
     sleep 2
     return 1
 }
@@ -3029,7 +3067,7 @@ configure_notifications() {
     while true; do
         local tg_status=$(telegram_status_text)
         local push_status=$(push_status_text)
-        clear
+        clear_menu
         echo -e "$UI_DIVIDER"
         echo -e "   通知与推送"
         echo -e "$UI_DIVIDER"
@@ -3057,7 +3095,7 @@ show_notification_logs() {
         cloudflare) title="Cloudflare 云端推送"; pattern='Worker|Cloudflare|云端|推送签名校验失败|^curl:' ;;
         *) return 1 ;;
     esac
-    clear
+    clear_menu
     echo -e "$UI_DIVIDER"
     echo -e "   ${title} · 最近日志"
     echo -e "$UI_DIVIDER"
@@ -3198,7 +3236,7 @@ configure_telegram() {
         jq -e '(.bot_token // "") != "" and (.chat_id // "") != ""' <<< "$tg" >/dev/null && bot="已配置"
         api=$(jq -r '.api_url // "https://api.telegram.org"' <<< "$tg")
         thresholds=$(jq -r '.thresholds // [50,80,100] | map(tostring) | join(", ")' <<< "$tg")
-        clear
+        clear_menu
         echo -e "$UI_DIVIDER"
         echo "   Telegram 通知"
         echo -e "$UI_DIVIDER"
@@ -3231,7 +3269,7 @@ configure_push() {
         url=$(jq -r '.worker_url // ""' <<< "$push")
         secret=$(jq -r 'if (.secret // "") == "" then "未配置" else "已配置" end' <<< "$push")
         key=$(jq -r '.node_key // ""' <<< "$push")
-        clear
+        clear_menu
         echo -e "$UI_DIVIDER"
         echo "   Cloudflare Worker 云端推送"
         echo -e "$UI_DIVIDER"
@@ -3263,15 +3301,16 @@ configure_push() {
 
 delete_port_flow() {
     local arr=("$@")
+    local id
     stop_edit_lock
     read_prompt -r -p "请输入要删除的端口 ID（0 返回）: " id
     id=$(strip_cr "$id")
-    [ "$id" = "0" ] && return
-    if [[ ! "$id" =~ ^[0-9]+$ ]] || [ "$id" -le 0 ]; then
-        echo -e "${RED}无效 ID。${PLAIN}"; sleep 1; return
+    [[ ! "$id" =~ ^0+$ ]] || return 0
+    if ! id=$(bounded_number "$id" "${#arr[@]}"); then
+        pm_error "无效序号，请按监控列表选择"
+        return 1
     fi
     local port=${arr[$((id-1))]}
-    if [ -z "$port" ]; then echo -e "${RED}无效 ID。${PLAIN}"; sleep 1; return; fi
 
     confirm_yes "确认删除端口 ${port}？" || return
 
@@ -3286,10 +3325,14 @@ _delete_port_config() {
     fi
 
     # 配置、Nftables 与 TC 作为一个操作处理；失败时恢复原配置。
-    local backup
-    backup=$(mktemp) || { pm_error "无法创建删除回滚文件"; return 1; }
+    local backup tmp blocked_before
+    if ! blocked_before=$(read_blocked_ports); then
+        pm_error "无法读取原封禁状态，删除已取消"
+        return 1
+    fi
+    backup=$(mktemp "${CONFIG_FILE}.delete.XXXXXX") || { pm_error "无法创建删除回滚文件"; return 1; }
     cp "$CONFIG_FILE" "$backup" || { rm -f "$backup"; pm_error "无法备份当前配置"; return 1; }
-    local tmp=$(mktemp)
+    tmp=$(mktemp) || { rm -f "$backup"; pm_error "无法创建删除临时文件"; return 1; }
     if jq "del(.ports[\"$port\"])" "$CONFIG_FILE" > "$tmp" && safe_write_config_from_file "$tmp"; then
         rm -f "$tmp"
         # 重载提交后会清理 TC；提交前不提前拆除原端口的限速规则。
@@ -3298,12 +3341,12 @@ _delete_port_config() {
             echo -e "${GREEN}端口 ${port} 已删除。${PLAIN}"; sleep 1
         else
             pm_error "端口 ${port} 删除后的规则清理失败，正在恢复"
-            if safe_write_config_from_file "$backup" && reload_all_rules; then
+            if safe_write_config_from_file "$backup" && reload_all_rules "$blocked_before"; then
                 echo -e "${RED}删除失败，原配置与规则已恢复。${PLAIN}"
+                rm -f "$backup"
             else
-                echo -e "${RED}删除失败且自动恢复不完整，请立即检查 ${LOG_FILE}。${PLAIN}"
+                pm_error "删除失败且自动恢复不完整。配置备份：$backup，请检查 ${LOG_FILE}"
             fi
-            rm -f "$backup"
             sleep 2
             return 1
         fi
@@ -3315,6 +3358,10 @@ _delete_port_config() {
 }
 
 update_script() {
+    if [[ $PM_OFFLINE == true ]]; then
+        printf '%s\n' '请上传新版 pm.sh，并用 Bash 运行本地文件完成更新。' >&2
+        return 1
+    fi
     echo -e "${YELLOW}正在检查更新...${PLAIN}"
     local tmp
     tmp=$(mktemp "${INSTALL_PATH}.update.XXXXXX") || {
@@ -3435,7 +3482,8 @@ uninstall_script() {
 # 入口逻辑
 # ==============================================================================
 check_root
-install_shortcut "${1:-}" || exit 1
+if [[ ${1:-} == --monitor ]]; then _BACKGROUND_MODE=true; fi
+install_shortcut "$@" || exit 1
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 if [ "${1:-}" == "--monitor" ] || [ "${1:-}" == "--ipl" ]; then
@@ -3472,13 +3520,13 @@ if [ "${1:-}" == "--monitor" ]; then
         exit 1
     fi
 elif [ "${1:-}" == "--ipl" ]; then
+    _ensure_unique_connection_snapshot || { pm_error "无法读取当前 TCP 连接，请检查 ss 后重试"; exit 1; }
     echo -e "$UI_DIVIDER"
     echo -e " 当前 TCP 接入"
     echo -e "$UI_DIVIDER"
-    _ensure_unique_connection_snapshot || true
     displayed=false
     for p in $(jq -r '.ports | keys[]' "$CONFIG_FILE" | sort -n); do
-        ips=$(_sentinel_scan_ips "$p")
+        ips=$(_sentinel_scan_ips "$p") || { pm_error "无法读取端口 ${p} 的接入快照"; exit 1; }
         cnt=0; [ -n "$ips" ] && cnt=$(printf '%s\n' "$ips" | grep -c .)
         [ "$displayed" = "true" ] && echo
         printf " 端口 %s · 在线 %s IP\n" "$p" "$cnt"
@@ -3496,6 +3544,5 @@ elif [ "${1:-}" == "update" ]; then
 elif [ "${1:-}" == "uninstall" ]; then
     uninstall_script
 else
-    _IS_MENU_MODE=true
     while true; do show_main_menu; done
 fi

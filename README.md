@@ -22,7 +22,7 @@ curl -fsSL -o vt.sh https://raw.githubusercontent.com/white-u/vps_script/main/vt
 
 菜单在支持颜色的交互终端中使用彩色文字。输出重定向、简单终端或设置了 `NO_COLOR` 时显示纯文本。
 
-GitHub 不可达时，把需要的脚本上传到 `vt.sh` 同目录，运行 `bash vt.sh --offline`。内网转发首次安装时，同目录还需要对应架构的 Realm 安装包，系统依赖使用现有 APT 源。本地模式下，`vt` 使用已安装命令或同目录脚本。sing-box、公网转发和每日流量调节的现有首次安装入口仍需在线获取发布文件。
+GitHub 不可达时，把需要的脚本上传到 `vt.sh` 同目录，运行 `bash vt.sh --offline`。内网转发首次安装还需要对应架构的 Realm 安装包。流量管理上传 `pm.sh`，每日流量调节上传 `tb.sh` 和与之配套的 `traffic_balance.py`。系统依赖使用现有 APT 源。sing-box 和公网转发的首次安装仍需在线获取发布文件。
 
 ## 功能与文档
 

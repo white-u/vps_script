@@ -10,6 +10,8 @@
 bash <(curl -fsSL https://raw.githubusercontent.com/white-u/vps_script/main/pm.sh)
 ```
 
+GitHub 不可达时，可上传 `pm.sh` 后运行 `bash pm.sh`，或把它放在 `vt.sh` 同目录后通过 `bash vt.sh --offline` 打开。工具箱本地模式需要 PM v1.1.0 或以上，已有旧版时可上传新版脚本。系统依赖使用当前 APT 源。PM 通过 Cron 定时采样，菜单会提示系统 Cron 是否尚未运行。
+
 ## 监控端口
 
 1. 运行 `pm`，选择 **1. 添加监控端口**。从扫描结果选取端口，或手动输入。按提示设置配额、计费方向、用户和重置日。

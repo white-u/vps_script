@@ -232,7 +232,7 @@ component_installed() {
         fw) [[ -x $BIN_DIR/realm ]] ;;
         fw-intranet) [[ -x $BIN_DIR/realm-intranet ]] ;;
         pm) [[ -f $PM_CONFIG_DIR/config.json ]] ;;
-        tb) [[ -x $BIN_DIR/tb && -f $TB_CONFIG_DIR/config.json ]] ;;
+        tb) [[ -f $TB_CONFIG_DIR/config.json ]] && has_shortcut tb ;;
         *) return 1 ;;
     esac
 }
@@ -249,6 +249,7 @@ component_config_inaccessible() {
 
 has_shortcut() {
     local target="$BIN_DIR/$1"
+    if [[ $1 == tb ]]; then target="$BIN_DIR/traffic-balance"; fi
     [[ -f $target && -x $target && -s $target ]]
 }
 
@@ -284,6 +285,30 @@ service_status() {
     fi
 }
 
+traffic_status() {
+    local component=$1 state
+    if component_config_inaccessible "$component"; then
+        printf '需 root 查看'
+    elif ! component_installed "$component"; then
+        if [[ $component == tb && -f $TB_CONFIG_DIR/config.json ]]; then
+            printf '管理程序缺失'
+        elif [[ $OFFLINE == true ]] && first_install_needs_online "$component"; then
+            printf '缺少本地安装文件'
+        else
+            printf '未配置'
+        fi
+    elif [[ $component == pm ]]; then
+        state=$(service_status cron)
+        case $state in
+            运行中) printf '已配置' ;;
+            已停止*) printf 'Cron 未运行' ;;
+            *) printf '状态未知（Cron）' ;;
+        esac
+    else
+        service_status traffic-balance
+    fi
+}
+
 show_status() {
     local component label unit state tone
     menu_heading '组件状态'
@@ -294,20 +319,20 @@ show_status() {
             fw) label='公网 Realm'; unit=realm ;;
             fw-intranet) label='内网 Realm'; unit=realm-intranet ;;
             pm) label='端口流量管理'; unit= ;;
-            tb) label='每日流量调节'; unit=traffic-balance ;;
+            tb) label='每日流量调节'; unit= ;;
         esac
-        if component_config_inaccessible "$component"; then
+        if [[ $component == pm || $component == tb ]]; then
+            state=$(traffic_status "$component")
+        elif component_config_inaccessible "$component"; then
             state='状态未知（无法读取配置目录）'
         elif ! component_installed "$component"; then
             state=未安装
-        elif [[ -z $unit ]]; then
-            state='已配置（使用 Cron）'
         else
             state=$(service_status "$unit")
         fi
         case $state in
             运行中|已配置*) tone=32 ;;
-            状态未知*) tone=33 ;;
+            状态未知*|Cron*|管理程序缺失|缺少本地安装文件|需\ root*) tone=33 ;;
             已停止*失败*) tone=31 ;;
             *) tone= ;;
         esac
@@ -320,10 +345,41 @@ show_status() {
 # 一次性功能直接执行。需要固定快捷命令的组件先校验并安装管理脚本。
 dispatch() (
     local file=$1 shortcut=${2:-} source= tmp= rc=0
-    local target="$BIN_DIR/$shortcut" version
+    local target="$BIN_DIR/$shortcut" version installed_version tb_use_launcher=false
     if [[ -n $SCRIPT_DIR && -f $SCRIPT_DIR/$file ]]; then source=$SCRIPT_DIR/$file; fi
     case $shortcut in
         sb) export VT_SB_FROM_TOOLBOX=1 VT_SB_OFFLINE="$OFFLINE" ;;
+        pm)
+            export VT_PM_OFFLINE="$OFFLINE"
+            if [[ $OFFLINE == true && -n $source ]]; then
+                version=$(script_version "$source" SCRIPT_VERSION) || version=
+                if [[ -z $version ]] || version_is_older "$version" 1.1.0; then
+                    menu_warn '同目录的 pm.sh 版本不支持本地模式。'
+                    source=
+                elif has_shortcut pm && installed_version=$(script_version "$target" SCRIPT_VERSION) \
+                    && version_is_older "$version" "$installed_version"; then
+                    menu_warn '同目录的 pm.sh 低于已安装版本，使用已安装的 PM。'
+                    source=
+                fi
+            fi
+            if [[ $OFFLINE == true && -z $source ]]; then
+                version=$(script_version "$target" SCRIPT_VERSION 2>/dev/null) || version=
+                if ! has_shortcut pm || [[ -z $version ]] || version_is_older "$version" 1.1.0; then
+                    fail '本地模式需要 PM v1.1.0 或以上，请上传新版 pm.sh 到 vt.sh 同目录。'
+                    return 1
+                fi
+            fi ;;
+        tb)
+            export VT_TB_OFFLINE="$OFFLINE"
+            target="$BIN_DIR/traffic-balance"
+            if [[ $OFFLINE == true ]] && { ! has_shortcut tb || ! grep -Fq 'VT_TB_OFFLINE =' "$target"; }; then
+                if [[ -z $source ]] || ! version=$(script_version "$source" TB_LAUNCHER_VERSION) \
+                    || version_is_older "$version" 1.2.0 || [[ ! -f $SCRIPT_DIR/traffic_balance.py ]]; then
+                    fail '本地模式需要新版 tb.sh 和与之配套的 traffic_balance.py。'
+                    return 1
+                fi
+                tb_use_launcher=true
+            fi ;;
         snell)
             export VT_SNELL_FROM_TOOLBOX=1 VT_SNELL_OFFLINE="$OFFLINE"
             if [[ $OFFLINE == true && -f ${source:-$target} ]]; then
@@ -333,10 +389,10 @@ dispatch() (
                 fi
             fi ;;
     esac
-    if [[ $OFFLINE == true && ( $shortcut == sb || $shortcut == snell ) && -n $source ]] && has_shortcut "$shortcut"; then
+    if [[ $OFFLINE == true && ( $shortcut == sb || $shortcut == snell || $shortcut == pm ) && -n $source ]] && has_shortcut "$shortcut"; then
         validate_script_file "$source" SCRIPT_VERSION || { fail "${file} 校验失败。"; return 1; }
         bash "$source" || rc=$?
-    elif [[ -n $shortcut ]] && has_shortcut "$shortcut"; then
+    elif [[ -n $shortcut && $tb_use_launcher == false ]] && has_shortcut "$shortcut"; then
         if [[ $shortcut == fw-intranet && -n $SCRIPT_DIR && $SCRIPT_DIR != "$BIN_DIR" ]]; then
             # 已有快捷命令仍可发现上传到工具箱目录的 Realm 安装包。
             cd -- "$SCRIPT_DIR" || return 1
@@ -369,7 +425,8 @@ dispatch() (
 
 first_install_needs_online() {
     case $1 in
-        sb|fw|tb) return 0 ;;
+        sb|fw) return 0 ;;
+        tb) [[ -z $SCRIPT_DIR || ! -f $SCRIPT_DIR/tb.sh || ! -f $SCRIPT_DIR/traffic_balance.py ]] ;;
         *) return 1 ;;
     esac
 }
@@ -424,12 +481,31 @@ show_proxy_option() {
     menu_option "$number" "$(printf '%-9s ' "$label"; menu_text "$tone" "$state")"
 }
 
+show_traffic_option() {
+    local number=$1 label=$2 component=$3 state tone
+    state=$(traffic_status "$component")
+    case $state in
+        运行中|已配置) tone=32 ;;
+        已停止*失败*) tone=31 ;;
+        *) tone=33 ;;
+    esac
+    menu_option "$number" "$label · $state" "$tone"
+}
+
 open_component() {
     local shortcut=$1 label=${2# }
     require_root || return 1
     require_service_manager || return 1
+    if [[ $shortcut == tb && -f $TB_CONFIG_DIR/config.json ]] && ! has_shortcut tb; then
+        fail '每日流量调节管理程序缺失，现有配置与流量记录已保留。请恢复原程序后重试。'
+        return 1
+    fi
     if ! component_installed "$shortcut"; then
         if [[ $OFFLINE == true ]] && first_install_needs_online "$shortcut"; then
+            if [[ $shortcut == tb ]]; then
+                fail '请把 tb.sh 和配套的 traffic_balance.py 上传到 vt.sh 同目录。'
+                return 1
+            fi
             fail "$label 的首次安装需要在线获取发布包。"; return 1
         fi
         confirm "安装并打开 $label？" || return 0
@@ -495,8 +571,8 @@ show_submenu() {
         4)
             menu_heading '流量管理'
             menu_rule
-            show_component_option 1 '端口流量管理（PM）' pm
-            show_component_option 2 '每日流量调节（TB）' tb ;;
+            show_traffic_option 1 '端口流量管理（PM）' pm
+            show_traffic_option 2 '每日流量调节（TB）' tb ;;
         5)
             menu_heading '网络诊断'
             menu_rule

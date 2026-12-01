@@ -10,6 +10,8 @@
 bash <(curl -fsSL https://raw.githubusercontent.com/white-u/vps_script/main/tb.sh)
 ```
 
+从工具箱进入，选择 **4. 流量管理 → 2. 每日流量调节**。GitHub 不可达时，将同一版本的 `tb.sh` 和 `traffic_balance.py` 上传到 `vt.sh` 同目录，再运行 `bash vt.sh --offline`。也可直接运行 `bash tb.sh --offline`。启动器会校验本地 Python 文件，系统依赖使用当前 APT 源。已有旧版时可用这两个文件打开本地管理菜单。菜单中的在线更新在本地模式下不可用，任务实际下载仍需能访问下载源。
+
 ## 使用
 
 1. 运行 `tb`，选择 **1 配置**，按套餐填写服务器带宽（Mbps），设置目标比例、下载占比和每日额度。
