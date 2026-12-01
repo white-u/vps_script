@@ -9,27 +9,84 @@ RED='\033[0;31m'
 YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m' # No Color
+SSHD_CONFIG=/etc/ssh/sshd_config
+SSHD_DROPIN_DIR=/etc/ssh/sshd_config.d
+SSH_BACKUP_ROOT=/etc/ssh
+SSH_LOCK_FILE=/run/lock/vps-init-ssh.lock
+INIT_HOSTS_FILE=/etc/hosts
+INIT_BBR_CONFIG=/etc/sysctl.d/99-vps-init-bbr.conf
 
 fail() {
-    echo -e "${RED}❌ 错误: $1${NC}" >&2
+    printf '%b错误：%s%b\n' "$RED" "$1" "$NC" >&2
     exit 1
 }
 
 warn() {
-    echo -e "${YELLOW}⚠️ 警告: $1${NC}" >&2
+    printf '%b警告：%s%b\n' "$YELLOW" "$1" "$NC" >&2
+}
+
+check_init_environment() {
+    local ID= machine tool
+    [[ $EUID -eq 0 ]] || fail "请使用 root 权限运行此脚本"
+    (( BASH_VERSINFO[0] >= 4 )) || fail "需要 Bash 4 或以上版本"
+    [[ $(uname -s) == Linux && -r /etc/os-release ]] || fail "需要 Linux 和 /etc/os-release"
+    . /etc/os-release || fail "无法读取系统发行版信息"
+    case $ID in
+        debian|ubuntu) ;;
+        *) fail "仅支持 Debian / Ubuntu（当前：${ID:-未知}）" ;;
+    esac
+    machine=$(uname -m) || fail "无法读取系统架构"
+    case $machine in
+        x86_64|amd64|aarch64|arm64) ;;
+        *) fail "需要 amd64 或 arm64（当前：${machine}）" ;;
+    esac
+    for tool in apt-get dpkg-query systemctl timedatectl; do
+        command -v "$tool" >/dev/null || fail "初始化需要 ${tool}"
+    done
+    [[ -d /run/systemd/system ]] && systemctl show --property=Version --value >/dev/null \
+        || fail "需要连接正在运行的 systemd"
 }
 
 install_base_tools() {
-    local iperf_status query_status=0
-    iperf_status=$(dpkg-query -W -f='${Status}' iperf3 2>/dev/null) || query_status=$?
-    [[ "$query_status" == 0 || "$query_status" == 1 ]] || fail "无法读取 iperf3 安装状态"
-    if [[ "$iperf_status" != 'install ok installed' ]]; then
+    local package state rc tool needs_iperf=false
+    local -a packages=(ca-certificates tzdata python3 wget unzip nano vim iperf3)
+    local -a missing=()
+    command -v sysctl >/dev/null || packages+=(procps)
+    command -v ss >/dev/null || packages+=(iproute2)
+
+    for package in "${packages[@]}"; do
+        rc=0
+        state=$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>&1) || rc=$?
+        (( rc < 2 )) || fail "无法读取 ${package} 的安装状态：${state}"
+        if [[ $state != installed ]]; then
+            missing+=("$package")
+            if [[ $package == iperf3 ]]; then needs_iperf=true; fi
+        fi
+    done
+
+    if [[ $needs_iperf == true ]]; then
+        if ! command -v debconf-set-selections >/dev/null; then
+            DEBIAN_FRONTEND=noninteractive apt-get install -y debconf \
+                || fail "无法安装 iperf3 所需的 debconf"
+        fi
+        # 避免 iperf3 首次安装时启动服务，保留已安装服务的原设置。
         printf '%s\n' 'iperf3 iperf3/start_daemon boolean false' | debconf-set-selections \
-            || fail "iperf3 默认不启动后台服务的设置失败，未继续安装"
+            || fail "无法预设 iperf3 为不启动后台服务"
     fi
-    # 首次安装不询问是否启动测速服务；已安装的服务沿用管理员原设置。
-    DEBIAN_FRONTEND=noninteractive apt install -y curl ca-certificates tzdata python3 wget unzip nano vim iperf3 \
-        || fail "基础工具安装失败"
+    if (( ${#missing[@]} )); then
+        printf '正在安装缺少的工具：%s\n' "${missing[*]}"
+        DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing[@]}" || fail "基础工具安装失败"
+    fi
+    for tool in python3 ss sysctl; do
+        command -v "$tool" >/dev/null || fail "基础工具安装后仍缺少 ${tool}"
+    done
+    [[ -s /etc/ssl/certs/ca-certificates.crt ]] || fail "未找到可用的 CA 证书文件"
+}
+
+prepare_system_packages() {
+    apt-get -o APT::Update::Error-Mode=any update || fail "APT 索引刷新失败，请检查当前软件源和网络"
+    apt-get -y --with-new-pkgs upgrade || fail "系统软件包升级失败，请检查 APT 输出"
+    install_base_tools
 }
 
 configure_timezone() {
@@ -50,13 +107,13 @@ configure_timezone() {
 configure_ip_preference() {
     local choice stage backup source=/etc/gai.conf
     while true; do
-        read_prompt -r -p "网络地址优先级（1 = IPv4 优先 / 2 = IPv6 优先，回车默认 1）: " choice
+        read_prompt -r -p "网络地址优先级（1 = IPv4 优先 / 2 = IPv6 优先 / keep = 保留，回车默认 1）: " choice
         choice=$(strip_cr "$choice")
         case "${choice:-1}" in
             1|4) choice=4; break ;;
             2|6) choice=6; break ;;
             keep) IP_PREFERENCE="保留系统配置"; return 0 ;;
-            *) warn "请输入 1（IPv4 优先）或 2（IPv6 优先）。" ;;
+            *) warn "请输入 1（IPv4 优先）、2（IPv6 优先）或 keep（保留）。" ;;
         esac
     done
     [[ ! -L "$source" && ( ! -e "$source" || -f "$source" ) ]] || fail "gai.conf 不是普通文件，未修改"
@@ -118,17 +175,93 @@ import_public_key() {
     echo "公钥已导入（或已存在）。"
 }
 
+inspect_ssh_config() {
+    local file=$1 standard_include=$2
+    awk -v dropins="$SSHD_DROPIN_DIR/*.conf" -v standard_include="$standard_include" '
+        {
+            line=$0; sub(/^[[:space:]]+/, "", line); sub(/[[:space:]]*#.*/, "", line)
+            n=split(line, field, /[[:space:]=]+/)
+            key=tolower(field[1])
+            if (key == "match") {
+                in_match=1
+                if (index(tolower(line), "localport")) unsupported=1
+            } else if (key == "include") {
+                if (!standard_include || in_match) unsupported=1
+                for (i=2; i<=n && field[i]!=""; i++) {
+                    item=field[i]; gsub(/^"|"$/, "", item)
+                    if (item == dropins || item == "sshd_config.d/*.conf") include=1
+                    else unsupported=1
+                }
+            } else if ((key == "authorizedkeyscommand" || key == "authorizedprincipalscommand") &&
+                       tolower(field[2]) != "none") {
+                unsupported=1
+            } else if (key == "port" && !in_match) {
+                port=1
+            }
+        }
+        END {
+            if (unsupported) exit 2
+            printf "%d %d\n", include, port
+        }
+    ' "$file"
+}
+
+select_ssh_port_file() {
+    local effective file config_shape has_dropins has_port
+    local -a candidates=() ports=()
+    command -v sshd >/dev/null || fail "SSH 配置需要 sshd"
+    [[ -f $SSHD_CONFIG && ! -L $SSHD_CONFIG ]] || fail "无法安全修改 SSH 主配置"
+    effective=$(sshd -T -f "$SSHD_CONFIG") || fail "无法读取当前 SSH 端口"
+    mapfile -t ports < <(awk 'tolower($1) == "port" && !seen[$2]++ {print $2}' <<< "$effective")
+    (( ${#ports[@]} == 1 )) || fail "当前 SSH 配置包含多个端口或无法确定端口，请手动处理"
+    SSH_ORIGINAL_PORT=${ports[0]}
+
+    config_shape=$(inspect_ssh_config "$SSHD_CONFIG" 1) \
+        || fail "SSH 主配置含非标准 Include、Match LocalPort 或动态密钥配置，请手动处理"
+    read -r has_dropins has_port <<< "$config_shape"
+    if [[ $has_port == 1 ]]; then candidates+=("$SSHD_CONFIG"); fi
+    if [[ $has_dropins == 1 ]]; then
+        for file in "$SSHD_DROPIN_DIR"/*.conf; do
+            if [[ ! -e $file && ! -L $file ]]; then continue; fi
+            [[ -f $file && ! -L $file ]] || fail "SSH 配置片段必须是普通文件，请手动处理 ${file}"
+            config_shape=$(inspect_ssh_config "$file" 0) \
+                || fail "SSH 配置片段含嵌套 Include、Match LocalPort 或动态密钥配置，请手动处理 ${file}"
+            read -r _ has_port <<< "$config_shape"
+            if [[ $has_port == 1 ]]; then candidates+=("$file"); fi
+        done
+    fi
+
+    case ${#candidates[@]} in
+        0)
+            [[ $SSH_ORIGINAL_PORT == 22 ]] || fail "无法定位旧端口配置，请手动处理"
+            SSH_PORT_FILE=$SSHD_CONFIG ;;
+        1) SSH_PORT_FILE=${candidates[0]} ;;
+        *) fail "多个配置文件声明了 SSH 端口，请手动确认端口来源" ;;
+    esac
+}
+
+lock_ssh_transaction() {
+    command -v flock >/dev/null || fail "SSH 配置需要 flock"
+    exec 9>"$SSH_LOCK_FILE" || fail "无法打开 SSH 初始化锁"
+    flock -n 9 || fail "已有另一个初始化会话在修改 SSH"
+}
+
 begin_ssh_transaction() {
     local tool
     for tool in sshd ssh-keygen ss python3; do command -v "$tool" >/dev/null 2>&1 || fail "SSH 配置需要 ${tool}"; done
+    SSH_ORIGINAL_LISTENERS=$(ssh_listener_snapshot "$SSH_ORIGINAL_PORT") || fail "无法读取原 SSH 监听地址"
+    [[ -n $SSH_ORIGINAL_LISTENERS ]] || fail "无法确定 SSH 服务正在监听的地址"
     SSH_ROOT_HOME=$(getent passwd root | cut -d: -f6)
     [[ "$SSH_ROOT_HOME" == /* && -d "$SSH_ROOT_HOME" ]] || fail "无法确定 root 主目录"
     SSH_KEY_FILE="${SSH_ROOT_HOME}/.ssh/authorized_keys"
     [[ ! -L "$SSH_KEY_FILE" && ( ! -e "$SSH_KEY_FILE" || -f "$SSH_KEY_FILE" ) ]] || fail "authorized_keys 不是普通文件"
-    SSH_BACKUP_DIR=$(mktemp -d /etc/ssh/init-backup.XXXXXX) || fail "SSH 备份目录创建失败"
+    SSH_BACKUP_DIR=$(mktemp -d "$SSH_BACKUP_ROOT/init-backup.XXXXXX") || fail "SSH 备份目录创建失败"
     chmod 700 "$SSH_BACKUP_DIR" || fail "SSH 备份目录权限设置失败"
     SSHD_BACKUP="${SSH_BACKUP_DIR}/sshd_config"
-    cp -p /etc/ssh/sshd_config "$SSHD_BACKUP" || fail "SSH 配置备份失败"
+    cp -p -- "$SSHD_CONFIG" "$SSHD_BACKUP" || fail "SSH 配置备份失败"
+    if [[ $SSH_PORT_FILE != "$SSHD_CONFIG" ]]; then
+        cp -p -- "$SSH_PORT_FILE" "$SSH_BACKUP_DIR/port_config" || fail "SSH 端口配置备份失败"
+    fi
     SSH_KEY_EXISTED=0
     if [[ -f "$SSH_KEY_FILE" ]]; then
         cp -p "$SSH_KEY_FILE" "${SSH_BACKUP_DIR}/authorized_keys" || fail "公钥备份失败"
@@ -136,6 +269,7 @@ begin_ssh_transaction() {
     fi
     SSH_KEY_CHANGED=0
     SSH_EXPECTED_KEY_FILE=""
+    SSH_EXPECTED_KEY=""
     SSH_RELOAD_ATTEMPTED=0
     SSH_TX_ACTIVE=1
     trap 'ssh_transaction_exit $?' EXIT
@@ -144,15 +278,22 @@ begin_ssh_transaction() {
     echo "SSH 配置已备份至 ${SSH_BACKUP_DIR}"
 }
 
-rollback_ssh_transaction() {
-    local stage status=0 config_restored=0
-    if stage=$(mktemp /etc/ssh/sshd_config.restore.XXXXXX) && \
-        cp -p "$SSHD_BACKUP" "$stage" && mv -f "$stage" /etc/ssh/sshd_config; then
-        config_restored=1
-    else
-        [[ -z "$stage" ]] || rm -f "$stage"
-        status=1
+restore_ssh_config() {
+    local backup=$1 target=$2 stage
+    stage=$(mktemp "${target}.restore.XXXXXX") || return 1
+    if ! cp -p -- "$backup" "$stage" || ! mv -fT -- "$stage" "$target"; then
+        rm -f -- "$stage"
+        return 1
     fi
+}
+
+rollback_ssh_transaction() {
+    local stage status=0 config_restored=1
+    restore_ssh_config "$SSHD_BACKUP" "$SSHD_CONFIG" || config_restored=0
+    if [[ $SSH_PORT_FILE != "$SSHD_CONFIG" ]]; then
+        restore_ssh_config "$SSH_BACKUP_DIR/port_config" "$SSH_PORT_FILE" || config_restored=0
+    fi
+    [[ $config_restored == 1 ]] || status=1
     if [[ "${SSH_KEY_CHANGED:-0}" == 1 ]]; then
         if [[ "$SSH_KEY_EXISTED" == 1 ]]; then
             if ! stage=$(mktemp "$(dirname "$SSH_KEY_FILE")/authorized_keys.restore.XXXXXX") || \
@@ -165,9 +306,14 @@ rollback_ssh_transaction() {
         fi
     fi
     if [[ "${SSH_RELOAD_ATTEMPTED:-0}" == 1 && "$config_restored" == 1 ]]; then
-        if ! sshd -t || ! systemctl reload "$SSH_SERVICE" || ! systemctl is-active --quiet "$SSH_SERVICE"; then
-            warn "SSH 服务恢复失败，请通过当前会话或控制台检查。"; status=1
+        if ! sshd -t -f "$SSHD_CONFIG"; then
+            status=1
+        elif systemctl is-active --quiet "$SSH_SERVICE"; then
+            reload_ssh_and_verify "$SSH_ORIGINAL_PORT" || status=1
+        elif ! systemctl start "$SSH_SERVICE" || ! wait_for_ssh_listener "$SSH_ORIGINAL_PORT" ''; then
+            status=1
         fi
+        if [[ $status != 0 ]]; then warn "SSH 服务恢复未完成，请通过当前会话或控制台检查。"; fi
     fi
     return "$status"
 }
@@ -187,16 +333,73 @@ ssh_transaction_exit() {
     exit "$status"
 }
 
+ssh_listener_snapshot() {
+    local port=$1 pid family output
+    pid=$(systemctl show --property=MainPID --value "$SSH_SERVICE") || return 1
+    [[ $pid =~ ^[1-9][0-9]*$ ]] || return 0
+
+    for family in 4 6; do
+        output=$(ss "-$family" -lntpeH "sport = :$port") || return 1
+        awk -v family="$family" -v pid="$pid" '
+            $0 ~ ("pid=" pid "[,)]") {
+                address=$4
+                sub(/:[0-9]+$/, "", address)
+                if (address=="*") address=(family==4 ? "0.0.0.0" : "[::]")
+                for (i=5; i<=NF; i++) {
+                    if ($i ~ /^ino:[1-9][0-9]*$/) print family, address, substr($i, 5)
+                }
+            }
+        ' <<< "$output"
+    done
+}
+
+wait_for_ssh_listener() {
+    local port=$1 previous=$2 attempt current
+    for ((attempt=0; attempt<5; attempt++)); do
+        if systemctl is-active --quiet "$SSH_SERVICE" &&
+            current=$(ssh_listener_snapshot "$port") &&
+            awk -v original="$SSH_ORIGINAL_LISTENERS" -v previous="$previous" '
+                BEGIN {
+                    n=split(original, lines, "\n")
+                    for (i=1; i<=n; i++) {
+                        split(lines[i], fields)
+                        if (fields[1]!="") expected[fields[1], fields[2]]=1
+                    }
+                    n=split(previous, lines, "\n")
+                    for (i=1; i<=n; i++) {
+                        split(lines[i], fields)
+                        if (fields[1]!="") old[fields[1], fields[2], fields[3]]=1
+                    }
+                }
+                NF==3 && !(($1, $2, $3) in old) { confirmed[$1, $2]=1 }
+                END {
+                    for (address in expected) {
+                        count++
+                        if (!(address in confirmed)) exit 1
+                    }
+                    if (!count) exit 1
+                }
+            ' <<< "$current"; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+reload_ssh_and_verify() {
+    local port=$1 previous
+    previous=$(ssh_listener_snapshot "$port") || return 1
+    systemctl reload "$SSH_SERVICE" && wait_for_ssh_listener "$port" "$previous"
+}
+
 activate_ssh_settings() {
     SSH_RELOAD_ATTEMPTED=1
-    if systemctl reload "$SSH_SERVICE" && sleep 1 && systemctl is-active --quiet "$SSH_SERVICE" && \
-        ss -lntpH | awk -v port="$SSH_PORT" '$4 ~ (":" port "$") && /"sshd"/ {found=1} END {exit !found}'; then
-        echo "SSH 服务已重载，并确认 sshd 正在监听新端口。"
+    if reload_ssh_and_verify "$SSH_PORT"; then
+        echo "SSH 服务已重载，并确认原有监听地址已切换到新端口。"
     else
-        fail "SSH 新端口未成功由 sshd 监听，将恢复备份"
+        fail "SSH 未能在全部原有地址启用新端口，将恢复备份"
     fi
-    SSH_TX_ACTIVE=0
-    trap - EXIT INT TERM HUP
 }
 
 validate_root_access() {
@@ -207,7 +410,40 @@ settings = {}
 for line in sys.stdin:
     name, _, value = line.rstrip().partition(" ")
     settings[name] = value
-home, expected_file, peer, hostname = sys.argv[1:]
+home, expected_file, expected_key, peer, hostname, mode = sys.argv[1:]
+paths = []
+for item in shlex.split(settings.get("authorizedkeysfile", "none")):
+    if item == "none":
+        continue
+    # 一次替换，防止 %%h 被错误展开为主目录。
+    item = re.sub(r"%[%huU]", lambda m: {"%%":"%", "%h":home, "%u":"root", "%U":"0"}[m[0]], item)
+    paths.append(pathlib.Path(item) if item.startswith("/") else pathlib.Path(home, item))
+if mode == "list":
+    seen = set()
+    for path in paths:
+        try:
+            if not path.is_file() or not path.stat().st_size:
+                continue
+            result = subprocess.run(["ssh-keygen", "-E", "sha256", "-lf", str(path)], text=True, capture_output=True)
+        except OSError as error:
+            print(str(error), file=sys.stderr)
+            continue
+        if result.returncode != 0:
+            print(f"无法列出 {path} 中的公钥: {result.stderr.strip()}", file=sys.stderr)
+            continue
+        for line in result.stdout.splitlines():
+            fields = line.split()
+            if len(fields) < 3 or not fields[1].startswith("SHA256:") or fields[1] in seen:
+                continue
+            seen.add(fields[1])
+            digest = fields[1][7:]
+            key_type = fields[-1].strip("()")
+            comment = " ".join(fields[2:-1])
+            comment = "".join(c for c in comment if c.isprintable())
+            if len(comment) > 16:
+                comment = comment[:13] + "..."
+            print(f"  {key_type:<8} SHA256:{digest[:10]}...{digest[-6:]} {comment}".rstrip())
+    sys.exit(0)
 def reject(message):
     print("SSH root 登录条件验证失败: " + message, file=sys.stderr)
     sys.exit(1)
@@ -254,13 +490,11 @@ methods = settings.get("authenticationmethods", "any").split()
 key_only = settings.get("passwordauthentication") == "no" and settings.get("kbdinteractiveauthentication", "no") == "no"
 if key_only and not any(m in ("any", "publickey") for m in methods):
     reject("AuthenticationMethods 不允许单公钥登录")
-paths = []
-for item in shlex.split(settings.get("authorizedkeysfile", "none")):
-    if item == "none":
-        continue
-    # 一次替换，防止 %%h 被错误展开为主目录。
-    item = re.sub(r"%[%huU]", lambda m: {"%%":"%", "%h":home, "%u":"root", "%U":"0"}[m[0]], item)
-    paths.append(pathlib.Path(item) if item.startswith("/") else pathlib.Path(home, item))
+if key_only and settings.get("revokedkeys", "none") != "none":
+    reject("已配置 RevokedKeys，请按现有策略手动核验公钥后关闭密码")
+minimum_rsa = settings.get("requiredrsasize")
+if minimum_rsa is not None and not minimum_rsa.isdigit():
+    reject("无法确认 SSH 最低 RSA 密钥长度")
 if not paths:
     reject("AuthorizedKeysFile 未启用公钥文件")
 if expected_file and pathlib.Path(expected_file) not in paths:
@@ -268,8 +502,11 @@ if expected_file and pathlib.Path(expected_file) not in paths:
 if not (expected_file or key_only):
     sys.exit(0)
 accepted = settings.get("pubkeyacceptedalgorithms", "").split(",")
+wanted = expected_key.split()[:2]
 for path in paths:
     try:
+        if wanted and expected_file and path != pathlib.Path(expected_file):
+            continue
         if not path.is_file():
             continue
         if settings.get("strictmodes", "yes") == "yes":
@@ -281,37 +518,71 @@ for path in paths:
             parts = line.split()
             if len(parts) < 2 or "-cert-" in parts[0]:
                 continue
+            if wanted and parts[:2] != wanted:
+                continue
             algorithms = ["rsa-sha2-512", "rsa-sha2-256"] if parts[0] == "ssh-rsa" else [parts[0]]
             if not any(a in accepted for a in algorithms):
                 continue
             # 不把带 from/command 等限制的旧密钥当作已确认可用的普通登录密钥。
             result = subprocess.run(["ssh-keygen", "-lf", "-"], input=line + "\n", text=True, capture_output=True)
-            if result.returncode == 0:
-                sys.exit(0)
+            if result.returncode != 0:
+                continue
+            if parts[0] == "ssh-rsa" and minimum_rsa is not None:
+                bits = result.stdout.split()
+                if not bits or not bits[0].isdigit() or int(bits[0]) < int(minimum_rsa):
+                    continue
+            sys.exit(0)
     except (OSError, ValueError) as error:
         print(str(error), file=sys.stderr)
 reject("未找到权限正确、算法受支持的有效普通公钥；请检查公钥文件及限制选项")
-' "${SSH_ROOT_HOME:-$HOME}" "${SSH_EXPECTED_KEY_FILE:-}" "$1" "$2"
+' "${SSH_ROOT_HOME:-$HOME}" "${SSH_EXPECTED_KEY_FILE:-}" "${SSH_EXPECTED_KEY:-}" "$1" "$2" "${3:-validate}"
+}
+
+apply_hostname() {
+    local name=$1 old_name=$2 file=$INIT_HOSTS_FILE stage
+    [[ $name =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] \
+        || fail "主机名只能使用字母、数字、连字符和点"
+    [[ -f $file && ! -L $file ]] || fail "无法安全更新 ${file}"
+    stage=$(mktemp "${file}.new.XXXXXX") || fail "无法创建 hosts 临时文件"
+    if ! cp -p -- "$file" "$stage" || ! awk -v name="$name" '
+        $1 == "127.0.1.1" {
+            match($0, /^[[:blank:]]*127[.]0[.]1[.]1[[:blank:]]*/)
+            tail = substr($0, RLENGTH + 1)
+            sub(/^[^[:blank:]#]+/, "", tail)
+            if (substr(tail, 1, 1) == "#") tail = " " tail
+            print "127.0.1.1\t" name tail
+            found = 1
+            next
+        }
+        { print }
+        END { if (!found) print "127.0.1.1\t" name }
+    ' "$file" > "$stage"; then
+        rm -f -- "$stage"
+        fail "无法生成 hosts 配置"
+    fi
+    if ! hostnamectl set-hostname "$name"; then
+        rm -f -- "$stage"
+        fail "主机名修改失败"
+    fi
+    if ! mv -fT -- "$stage" "$file"; then
+        rm -f -- "$stage"
+        hostnamectl set-hostname "$old_name" || fail "hosts 更新失败，原主机名恢复失败"
+        fail "hosts 更新失败，已恢复原主机名"
+    fi
 }
 
 configure_bbr() {
-    local congestion qdisc stage source=/etc/sysctl.d/99-vps-init-bbr.conf
-    congestion=$(sysctl -n net.ipv4.tcp_congestion_control) || fail "无法读取拥塞控制运行状态"
-    qdisc=$(sysctl -n net.core.default_qdisc) || fail "无法读取队列运行状态"
-    if [[ "$congestion" != bbr || "$qdisc" != fq ]]; then
-        sysctl -w net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr \
-            || fail "BBR 运行参数应用失败，未报告开启成功"
-    fi
-    congestion=$(sysctl -n net.ipv4.tcp_congestion_control) || fail "无法确认 BBR 运行状态"
-    qdisc=$(sysctl -n net.core.default_qdisc) || fail "无法确认队列运行状态"
-    [[ "$congestion" == bbr && "$qdisc" == fq ]] || fail "BBR 运行参数未生效"
-    mkdir -p /etc/sysctl.d || fail "无法创建 sysctl.d 配置目录"
-    stage=$(mktemp /etc/sysctl.d/99-vps-init-bbr.conf.new.XXXXXX) || fail "无法创建 BBR 配置临时文件"
-    if [[ -e "$source" ]]; then
-        if ! cp -p "$source" "$stage"; then rm -f "$stage"; fail "BBR 配置备份失败"; fi
+    local old_congestion old_qdisc stage source=$INIT_BBR_CONFIG
+    local current_congestion current_qdisc restored=true
+    old_congestion=$(sysctl -n net.ipv4.tcp_congestion_control) || fail "无法读取拥塞控制运行状态"
+    old_qdisc=$(sysctl -n net.core.default_qdisc) || fail "无法读取队列运行状态"
+    mkdir -p -- "$(dirname "$source")" || fail "无法创建 sysctl.d 配置目录"
+    stage=$(mktemp "${source}.new.XXXXXX") || fail "无法创建 BBR 配置临时文件"
+    if [[ -e $source ]]; then
+        if ! cp -p -- "$source" "$stage"; then rm -f -- "$stage"; fail "BBR 配置备份失败"; fi
     else
         source=/dev/null
-        if ! chmod 644 "$stage"; then rm -f "$stage"; fail "BBR 配置权限设置失败"; fi
+        if ! chmod 644 "$stage"; then rm -f -- "$stage"; fail "BBR 配置权限设置失败"; fi
     fi
     if ! awk '
         {
@@ -328,11 +599,29 @@ configure_bbr() {
             if (!fq) print "net.core.default_qdisc = fq"
             if (!bbr) print "net.ipv4.tcp_congestion_control = bbr"
         }
-    ' "$source" > "$stage" || ! mv -f "$stage" /etc/sysctl.d/99-vps-init-bbr.conf; then
-        rm -f "$stage"
-        fail "BBR 运行参数已应用，但持久化配置写入失败"
+    ' "$source" > "$stage"; then
+        rm -f -- "$stage"
+        fail "BBR 持久化配置生成失败"
     fi
-    echo -e "${GREEN}BBR 已开启，并确认运行参数与持久化配置。${NC}"
+    if { [[ $old_congestion == bbr && $old_qdisc == fq ]] ||
+        sysctl -w net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr; } &&
+        current_congestion=$(sysctl -n net.ipv4.tcp_congestion_control) &&
+        current_qdisc=$(sysctl -n net.core.default_qdisc) &&
+        [[ $current_congestion == bbr && $current_qdisc == fq ]] &&
+        mv -fT -- "$stage" "$INIT_BBR_CONFIG"; then
+        echo -e "${GREEN}BBR 已开启，并确认运行参数与持久化配置。${NC}"
+        return 0
+    fi
+
+    rm -f -- "$stage"
+    if [[ $old_congestion != bbr || $old_qdisc != fq ]]; then
+        sysctl -w "net.ipv4.tcp_congestion_control=$old_congestion" || restored=false
+        sysctl -w "net.core.default_qdisc=$old_qdisc" || restored=false
+        [[ $(sysctl -n net.ipv4.tcp_congestion_control) == "$old_congestion" &&
+           $(sysctl -n net.core.default_qdisc) == "$old_qdisc" ]] || restored=false
+    fi
+    [[ $restored == true ]] || fail "BBR 初始化失败，原运行参数未全部恢复，请检查 sysctl"
+    fail "BBR 初始化失败，已保留原持久化配置及运行参数"
 }
 
 report_network_time() {
@@ -365,11 +654,12 @@ strip_cr() { echo "${1//$'\r'/}"; }
 # 全局设置放在 Include 和 Match 之前，避免云镜像的前置配置抢先生效。
 # 保留 Match 内的现有策略；稍后验证当前 root 连接的最终生效配置。
 sshd_set() {
-    local settings tmp
+    local file=$1 settings tmp
+    shift
     (( $# >= 2 && $# % 2 == 0 )) || fail "SSH 设置必须成对提供配置项和值"
     settings=$(printf '%s %s\n' "$@") || fail "SSH 配置项生成失败"
-    tmp=$(mktemp /etc/ssh/sshd_config.new.XXXXXX) || fail "SSH 配置临时文件创建失败"
-    if ! cp -p /etc/ssh/sshd_config "$tmp"; then
+    tmp=$(mktemp "${file}.new.XXXXXX") || fail "SSH 配置临时文件创建失败"
+    if ! cp -p -- "$file" "$tmp"; then
         rm -f "$tmp"
         fail "SSH 配置元数据复制失败"
     fi
@@ -391,11 +681,11 @@ sshd_set() {
             if (!in_match && (option in replaced)) next
             print
         }
-    ' /etc/ssh/sshd_config > "$tmp"; then
+    ' "$file" > "$tmp"; then
         rm -f "$tmp"
         fail "SSH 配置生成失败"
     fi
-    if ! mv -f "$tmp" /etc/ssh/sshd_config; then
+    if ! mv -fT -- "$tmp" "$file"; then
         rm -f "$tmp"
         fail "SSH 配置写入失败"
     fi
@@ -451,50 +741,83 @@ PY
 }
 
 validate_sshd_settings() {
-    local effective global_effective context client_ip client_port server_ip server_port client_host use_dns
-    SSH_AUTH_SUMMARY="未知（未完成验证）"
+    local phase=$1 effective global_effective context client_ip client_port server_ip server_port client_host use_dns auth comparison_port
     local -a contexts=(global root)
     read -r client_ip client_port server_ip server_port <<< "${SSH_CONNECTION:-127.0.0.1 0 127.0.0.1 0}"
-    global_effective=$(sshd -T) || return 1
-    use_dns=$(awk '$1 == "usedns" {print $2}' <<< "$global_effective")
+    comparison_port=$SSH_PORT
+    if [[ $phase == capture ]]; then comparison_port=$SSH_ORIGINAL_PORT; fi
+
+    global_effective=$(sshd -T -f "$SSHD_CONFIG") || return 1
+    use_dns=$(awk 'tolower($1) == "usedns" {print $2}' <<< "$global_effective")
     case "$use_dns" in
         yes)
-            if [ -z "${SSH_CONNECTION:-}" ]; then
-                warn "UseDNS yes 时需要 SSH_CONNECTION 才能验证当前客户端域名，未重载服务。"
+            if [[ -z ${SSH_CONNECTION:-} ]]; then
+                warn "UseDNS yes 时需要 SSH_CONNECTION 才能验证当前客户端域名。"
                 return 1
             fi
             client_host=$(resolve_ssh_client_host "$client_ip") || return 1
             contexts+=(root-dns)
             ;;
         no) ;;
-        *) warn "无法确定 SSH UseDNS 生效配置，未重载服务。"; return 1 ;;
+        *) warn "无法确定 SSH UseDNS 生效配置。"; return 1 ;;
     esac
-    # DNS 成功时检查域名；也检查以 IP 匹配的情形，避免 DNS 失败时绕过验证。
     for context in "${contexts[@]}"; do
-        if [ "$context" = global ]; then
+        if [[ $context == global ]]; then
             effective=$global_effective
-        elif [ "$context" = root-dns ]; then
-            effective=$(sshd -T -C "user=root,host=${client_host},addr=${client_ip},laddr=${server_ip},lport=${SSH_PORT}") || return 1
+        elif [[ $context == root-dns ]]; then
+            effective=$(sshd -T -f "$SSHD_CONFIG" -C "user=root,host=${client_host},addr=${client_ip},laddr=${server_ip},lport=${comparison_port}") || return 1
         else
-            effective=$(sshd -T -C "user=root,host=${client_ip},addr=${client_ip},laddr=${server_ip},lport=${SSH_PORT}") || return 1
+            effective=$(sshd -T -f "$SSHD_CONFIG" -C "user=root,host=${client_ip},addr=${client_ip},laddr=${server_ip},lport=${comparison_port}") || return 1
         fi
-        if ! awk -v port="$SSH_PORT" -v disable_pwd="${DISABLE_PWD:-n}" '
-            $1 == "port" { if ($2 == port) port_ok = 1; else unexpected_port = 1 }
-            $1 == "permitrootlogin" && $2 == "yes" { root_ok = 1 }
-            $1 == "pubkeyauthentication" && $2 == "yes" { key_ok = 1 }
-            $1 == "passwordauthentication" && $2 == "no" { password_off = 1 }
-            $1 ~ /^(kbdinteractiveauthentication|challengeresponseauthentication)$/ && $2 == "no" { interactive_off = 1 }
-            END { exit !(port_ok && !unexpected_port && root_ok && key_ok &&
-                (tolower(disable_pwd) != "y" || (password_off && interactive_off))) }
+        effective=$(awk '{sub(/^[^[:space:]]+/, tolower($1)); print}' <<< "$effective")
+        if ! awk -v port="$comparison_port" '
+            $1 == "port" { if ($2 == port) found=1; else unexpected=1 }
+            $1 == "listenaddress" { if ($2 ~ (":" port "$")) listening=1; else unexpected=1 }
+            END { exit !(found && listening && !unexpected) }
         ' <<< "$effective"; then
-            warn "SSH 生效配置与所选设置不符（${context}），未重载服务。"
+            warn "SSH 生效配置未切换到唯一预期端口（${context}）。"
             return 1
         fi
-        if [[ "$context" != global ]]; then
+        auth=$(awk '
+            $1 ~ /^(permitrootlogin|pubkeyauthentication|passwordauthentication|kbdinteractiveauthentication|challengeresponseauthentication|authenticationmethods|authorizedkeysfile|authorizedkeyscommand|authorizedkeyscommanduser|pubkeyacceptedalgorithms|revokedkeys|requiredrsasize|allowusers|denyusers|allowgroups|denygroups|forcecommand|chrootdirectory|usepam)$/ { print }
+        ' <<< "$effective")
+        case $phase in
+            capture)
+                SSH_AUTH_BASELINE[$context]=$auth
+                continue ;;
+            preserve)
+                if [[ ! ${SSH_AUTH_BASELINE[$context]+set} || $auth != "${SSH_AUTH_BASELINE[$context]}" ]]; then
+                    warn "变更端口会改变现有 SSH 认证策略（${context}）。"
+                    return 1
+                fi ;;
+            key-only)
+                if ! awk '
+                    $1 == "permitrootlogin" && $2 ~ /^(yes|prohibit-password|without-password)$/ {root_ok=1}
+                    $1 == "pubkeyauthentication" && $2 == "yes" {key_ok=1}
+                    $1 == "passwordauthentication" && $2 == "no" {password_off=1}
+                    $1 ~ /^(kbdinteractiveauthentication|challengeresponseauthentication)$/ && $2 == "no" {interactive_off=1}
+                    END {exit !(root_ok && key_ok && password_off && interactive_off)}
+                ' <<< "$effective"; then
+                    warn "无法确认 SSH 公钥可用及密码认证已禁用（${context}）。"
+                    return 1
+                fi ;;
+        esac
+        if [[ $context != global && ( $phase == key-only || -n ${SSH_EXPECTED_KEY_FILE:-} ) ]]; then
+            if ! grep -qx 'pubkeyauthentication yes' <<< "$effective" ||
+                ! grep -Eq '^permitrootlogin (yes|prohibit-password|without-password)$' <<< "$effective"; then
+                warn "当前认证策略不允许 root 使用普通公钥登录（${context}）。"
+                return 1
+            fi
             validate_root_access "$client_ip" "${client_host:-$client_ip}" <<< "$effective" || return 1
         fi
     done
-    SSH_AUTH_SUMMARY="公钥已启用"
+    if [[ $phase == capture ]]; then return 0; fi
+
+    if grep -qx 'pubkeyauthentication yes' <<< "$effective"; then
+        SSH_AUTH_SUMMARY="公钥已启用"
+    else
+        SSH_AUTH_SUMMARY="公钥已禁用"
+    fi
     if grep -qx 'passwordauthentication yes' <<< "$effective"; then
         SSH_AUTH_SUMMARY+=" · 密码已启用"
     else
@@ -507,22 +830,20 @@ validate_sshd_settings() {
     fi
 }
 
+existing_root_key_fingerprints() {
+    local effective=${SSH_AUTH_BASELINE[root-dns]:-${SSH_AUTH_BASELINE[root]}}
+    validate_root_access '' '' list <<< "$effective"
+}
+
 # ==============================
 # 0. 环境预检
 # ==============================
-if [ ! -f /etc/debian_version ]; then
-    echo -e "${RED}错误：本脚本仅支持 Debian/Ubuntu 系统。${NC}"
-    exit 1
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
+if [[ ! -t 0 || ! -t 1 || -z "${TERM:-}" || $TERM == dumb || $TERM == vt100 || -n "${NO_COLOR+x}" ]]; then
+    GREEN= RED= YELLOW= BLUE= NC=
 fi
+check_init_environment
 
-# 检查 Root 权限
-
-if [[ $EUID -ne 0 ]]; then
-   echo -e "${RED}错误：请使用 root 权限运行此脚本。${NC}"
-   exit 1
-fi
-
-clear
 echo -e "${BLUE}=================================================${NC}"
 echo -e "${BLUE}   Linux 服务器初始化（内网版）   ${NC}"
 echo -e "${BLUE}=================================================${NC}"
@@ -531,8 +852,7 @@ echo -e "${BLUE}=================================================${NC}"
 # 1. 系统更新与基础工具
 # ==============================
 echo -e "${YELLOW}[1/6] 正在更新系统并安装基础工具...${NC}"
-apt update -y && apt upgrade -y || fail "系统软件包更新失败，请检查 APT 源和网络"
-install_base_tools
+prepare_system_packages
 echo -e "${GREEN}系统更新及基础工具安装完成。${NC}"
 
 # ==============================
@@ -552,11 +872,7 @@ echo -e "当前主机名: ${BLUE}${CURRENT_HOSTNAME}${NC}"
 read_prompt -r -p "请输入新的主机名 (直接回车跳过): " NEW_HOSTNAME
 NEW_HOSTNAME=$(strip_cr "$NEW_HOSTNAME")
 if [ ! -z "$NEW_HOSTNAME" ]; then
-    hostnamectl set-hostname "$NEW_HOSTNAME" || fail "主机名修改失败"
-    sed -i "s/127.0.1.1.*/127.0.1.1\t$NEW_HOSTNAME/" /etc/hosts || fail "/etc/hosts 更新失败"
-    if ! grep -q "127.0.1.1" /etc/hosts; then
-        echo -e "127.0.1.1\t$NEW_HOSTNAME" >> /etc/hosts || fail "/etc/hosts 写入失败"
-    fi
+    apply_hostname "$NEW_HOSTNAME" "$CURRENT_HOSTNAME"
     echo -e "${GREEN}主机名已修改为: ${NEW_HOSTNAME}${NC}"
 else
     NEW_HOSTNAME="$CURRENT_HOSTNAME"
@@ -595,34 +911,28 @@ while true; do
     fi
 done
 
-echo -e "${YELLOW}切换 SSH 端口前，请先在云服务商安全组中放行 TCP ${SSH_PORT}。${NC}"
-read_prompt -p "确认安全组已放行该端口？请输入 yes 继续: " PORT_READY
-PORT_READY=$(strip_cr "$PORT_READY")
-if [ "$PORT_READY" != "yes" ]; then
-    echo -e "${YELLOW}已取消 SSH 配置，当前 SSH 服务未改动。${NC}"
-    exit 0
-fi
-
 if systemctl is-active --quiet ssh.socket || systemctl is-active --quiet sshd.socket; then
     fail "检测到 SSH socket 激活，请通过系统的 socket 配置管理 SSH 端口。"
 fi
 
-# 先放行主机本地防火墙，再修改 sshd，避免正确配置也被本机规则拦截。
-if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
-    ufw allow "${SSH_PORT}/tcp" >/dev/null || { echo -e "${RED}UFW 放行失败，已停止。${NC}"; exit 1; }
-elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
-    firewall-cmd --permanent --add-port="${SSH_PORT}/tcp" >/dev/null && firewall-cmd --reload >/dev/null || {
-        echo -e "${RED}firewalld 放行失败，已停止。${NC}"; exit 1;
-    }
-fi
-
+lock_ssh_transaction
+select_ssh_port_file
+declare -A SSH_AUTH_BASELINE=()
+validate_sshd_settings capture || fail "无法确认变更前的 SSH 认证策略"
 SSH_SERVICE="sshd"
 systemctl cat sshd.service >/dev/null 2>&1 || SSH_SERVICE="ssh"
 begin_ssh_transaction
 
 # --- 配置密钥登录 ---
 echo -e "${YELLOW}--- 密钥登录设置 ---${NC}"
-read_prompt -p "是否导入 SSH 公钥 (Public Key)? [y/n]: " IMPORT_KEY
+EXISTING_KEYS=$(existing_root_key_fingerprints) || fail "无法读取现有 SSH 公钥"
+IMPORT_KEY_PROMPT='是否添加 SSH 公钥？[y/N]: '
+if [[ -n $EXISTING_KEYS ]]; then
+    echo "现有 root SSH 公钥"
+    printf '%s\n' "$EXISTING_KEYS"
+    IMPORT_KEY_PROMPT='是否继续添加 SSH 公钥？[y/N]: '
+fi
+read_prompt -r -p "$IMPORT_KEY_PROMPT" IMPORT_KEY
 IMPORT_KEY=$(strip_cr "$IMPORT_KEY")
 if [[ "$IMPORT_KEY" =~ ^[Yy]$ ]]; then
     echo -e "请粘贴完整的一行 SSH 公钥（支持 ssh-ed25519、ssh-rsa 等类型）:"
@@ -632,6 +942,7 @@ if [[ "$IMPORT_KEY" =~ ^[Yy]$ ]]; then
         SSH_KEY_CHANGED=1
         import_public_key "$PUB_KEY" "$SSH_KEY_FILE" || fail "公钥导入失败，停止 SSH 配置"
         SSH_EXPECTED_KEY_FILE=$SSH_KEY_FILE
+        SSH_EXPECTED_KEY=$PUB_KEY
     else
         echo -e "${RED}未输入公钥，跳过密钥设置。${NC}"
     fi
@@ -639,44 +950,28 @@ else
     echo -e "跳过密钥导入，保留默认设置。"
 fi
 
-# --- 禁用密码登录 (独立判断) ---
-if [[ -f "$SSH_KEY_FILE" ]] && ssh-keygen -lf "$SSH_KEY_FILE" >/dev/null 2>&1; then
-    echo -e "${GREEN}检测到有效 SSH 公钥。${NC}"
-    read_prompt -p "是否禁用密码登录 (推荐)? [y/n]: " DISABLE_PWD
+# 只有检测到公钥时才提供关闭密码选项，应用前检查生效认证配置。
+DISABLE_PWD=n
+if [[ -n $EXISTING_KEYS || $SSH_KEY_CHANGED == 1 ]]; then
+    read_prompt -r -p "是否关闭 SSH 密码登录？[y/N]: " DISABLE_PWD
     DISABLE_PWD=$(strip_cr "$DISABLE_PWD")
-    if [[ "$DISABLE_PWD" =~ ^[Yy]$ ]]; then
-        SSH_EXPECTED_KEY_FILE=$SSH_KEY_FILE
-        echo -e "${YELLOW}将禁用密码登录，稍后统一写入并验证 SSH 配置。${NC}"
-    else
-        echo -e "${YELLOW}保留原有密码认证设置，稍后显示实际生效状态。${NC}"
-    fi
 else
-    DISABLE_PWD=n
-    echo -e "${YELLOW}未检测到有效 SSH 公钥，保留原有密码认证设置。${NC}"
+    echo "未找到已配置的公钥，保留密码认证设置。"
 fi
 
-# 应用 SSH 配置
-SSH_SETTINGS=(Port "$SSH_PORT" PermitRootLogin yes PubkeyAuthentication yes)
-if [[ "$DISABLE_PWD" =~ ^[Yy]$ ]]; then
-    SSH_SETTINGS+=(PasswordAuthentication no KbdInteractiveAuthentication no ChallengeResponseAuthentication no)
+echo -e "${YELLOW}正在验证 SSH 配置并重载服务...${NC}"
+sshd_set "$SSH_PORT_FILE" Port "$SSH_PORT"
+sshd -t -f "$SSHD_CONFIG" || fail "SSH 配置语法校验失败，将恢复备份"
+validate_sshd_settings preserve || fail "SSH 生效配置校验失败，将恢复备份"
+if [[ $DISABLE_PWD =~ ^[Yy]$ ]]; then
+    sshd_set "$SSHD_CONFIG" PasswordAuthentication no KbdInteractiveAuthentication no ChallengeResponseAuthentication no
+    sshd -t -f "$SSHD_CONFIG" || fail "SSH 认证配置语法校验失败，将恢复备份"
+    validate_sshd_settings key-only || fail "SSH 认证生效配置校验失败，将恢复备份"
 fi
-sshd_set "${SSH_SETTINGS[@]}"
-
-# ==============================
-# 6. 重载 SSH 服务与提示
-# ==============================
-echo -e "${YELLOW}[6/6] 正在验证 SSH 配置并重载服务...${NC}"
-
-# 验证配置语法 (防止重启失败导致失联)
-if ! sshd -t; then
-    fail "SSH 配置文件语法校验失败，将恢复备份"
-fi
-
-if ! validate_sshd_settings; then
-    fail "SSH 最终生效配置校验失败，将恢复备份"
-fi
-
 activate_ssh_settings
+SSH_TX_ACTIVE=0
+trap - EXIT INT TERM HUP
+exec 9>&-
 
 echo -e "${BLUE}=================================================${NC}"
 echo -e "${GREEN}   配置已完成   ${NC}"
