@@ -12,7 +12,7 @@ BLUE='\033[36m'
 TITLE='\033[1;36m'
 PLAIN='\033[0m'
 
-SCRIPT_VERSION="1.1.0"
+SCRIPT_VERSION="1.2.0"
 SHORTCUT_NAME="sb"
 INSTALL_PATH="/usr/local/bin/${SHORTCUT_NAME}"
 
@@ -33,6 +33,7 @@ SB_LOCK_FILE="/run/sing-box-manager.lock"
 
 # Optional sing-box target version (without v prefix), e.g. "1.14.0"; config checks still apply.
 PINNED_SB_VERSION=""
+LOCAL_SB_VERSION="1.14.7"
 SS2022_METHOD="2022-blake3-aes-128-gcm"
 SS2022_KEY_BYTES=16
 
@@ -158,7 +159,12 @@ detect_pkg_mgr() {
 check_deps() {
   local pm d
   pm=$(detect_pkg_mgr)
-  local deps=("curl" "tar" "jq" "openssl" "qrencode" "ss" "flock")
+  local deps=(tar jq openssl qrencode ss flock)
+  local -a network_packages=()
+  if [[ ${VT_SB_OFFLINE:-false} != true ]]; then
+    deps+=(curl)
+    network_packages=(curl ca-certificates)
+  fi
   if [[ "$pm" == "apk" ]]; then
     deps+=("bash" "rc-service" "rc-update" "pgrep")
   fi
@@ -167,7 +173,10 @@ check_deps() {
     command -v "$d" >/dev/null 2>&1 || missing+=("$d")
   done
 
-  [[ -s /etc/ssl/certs/ca-certificates.crt || -s /etc/pki/tls/certs/ca-bundle.crt ]] || missing+=(ca-certificates)
+  if [[ ${VT_SB_OFFLINE:-false} != true &&
+        ! -s /etc/ssl/certs/ca-certificates.crt && ! -s /etc/pki/tls/certs/ca-bundle.crt ]]; then
+    missing+=(ca-certificates)
+  fi
   if [[ ${#missing[@]} -eq 0 ]]; then return; fi
 
   printf '正在安装缺少的依赖：%s\n' "${missing[*]}"
@@ -176,16 +185,16 @@ check_deps() {
       if ! apt-get update -y; then
         sb_warn "部分 APT 软件源刷新失败；将使用现有索引继续安装依赖。请检查上方报错的软件源。"
       fi
-      apt-get install -y curl ca-certificates tar jq openssl qrencode iproute2 util-linux || true
+      apt-get install -y "${network_packages[@]}" tar jq openssl qrencode iproute2 util-linux || true
       ;;
     yum)
-      yum install -y curl ca-certificates tar jq openssl qrencode iproute util-linux
+      yum install -y "${network_packages[@]}" tar jq openssl qrencode iproute util-linux
       ;;
     dnf)
-      dnf install -y curl ca-certificates tar jq openssl qrencode iproute util-linux
+      dnf install -y "${network_packages[@]}" tar jq openssl qrencode iproute util-linux
       ;;
     apk)
-      apk add --no-cache bash curl ca-certificates tar jq openssl iproute2 openrc procps flock || true
+      apk add --no-cache bash "${network_packages[@]}" tar jq openssl iproute2 openrc procps flock || true
       if ! apk add --no-cache libqrencode-tools; then
         sb_warn "qrencode 安装失败，节点仍可使用，但不显示二维码。请确认 Alpine community 仓库已启用。"
       fi
@@ -195,13 +204,17 @@ check_deps() {
       ;;
   esac
 
-  local hard=("curl" "tar" "jq" "openssl" "ss" "flock")
+  local hard=(tar jq openssl ss flock)
+  if [[ ${VT_SB_OFFLINE:-false} != true ]]; then hard+=(curl); fi
   if [[ "$pm" == "apk" ]]; then
     hard+=("bash" "rc-service" "rc-update" "pgrep")
   fi
   local failed=()
   for d in "${hard[@]}"; do command -v "$d" >/dev/null 2>&1 || failed+=("$d"); done
-  [[ -s /etc/ssl/certs/ca-certificates.crt || -s /etc/pki/tls/certs/ca-bundle.crt ]] || failed+=(ca-certificates)
+  if [[ ${VT_SB_OFFLINE:-false} != true &&
+        ! -s /etc/ssl/certs/ca-certificates.crt && ! -s /etc/pki/tls/certs/ca-bundle.crt ]]; then
+    failed+=(ca-certificates)
+  fi
   if [[ ${#failed[@]} -gt 0 ]]; then
     sb_error "依赖安装失败: ${failed[*]}，请手动安装后重试。"
     exit 1
@@ -304,8 +317,8 @@ service_log_hint() {
 
 map_arch_sb() {
   case $(uname -m) in
-    x86_64) echo "amd64" ;;
-    aarch64|armv8*) echo "arm64" ;;
+    x86_64|amd64) echo "amd64" ;;
+    aarch64|arm64|armv8*) echo "arm64" ;;
     *) sb_error "不支持的架构: $(uname -m)"; exit 1 ;;
   esac
 }
@@ -368,6 +381,17 @@ get_release_asset_digest() {
   digest=${digest#sha256:}
   [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || return 1
   echo "$digest"
+}
+
+local_release_asset_digest() {
+  # SHA-256 from the immutable upstream release. Keyed by the exact archive name.
+  case "$1" in
+    sing-box-1.14.7-linux-amd64.tar.gz) echo f75e976ec0159c7d4734708d66247303a3f5c923614aa37c5764bfd82e57b97a ;;
+    sing-box-1.14.7-linux-arm64.tar.gz) echo 281d1ac13395622b14c79db146403fdae6d16b1eb7ac421dfbc29e55a6e0d54a ;;
+    sing-box-1.14.7-linux-amd64-musl.tar.gz) echo eeefe94753321ecf679d5f12e5e7c287889304be50a7185b975a55a6e900fc39 ;;
+    sing-box-1.14.7-linux-arm64-musl.tar.gz) echo bac1ea2997b5483704d851bc734a88bad97843c026f3458b6440b064ecc2594f ;;
+    *) return 1 ;;
+  esac
 }
 
 init_meta_if_missing() {
@@ -583,7 +607,11 @@ begin_sb_transaction() {
     esac
   fi
   if [[ "$kind" == core ]]; then
-    _SB_TX_FILES+=("$SB_BIN" "$_SB_TX_UNIT" "$INSTALL_PATH")
+    _SB_TX_FILES+=("$SB_BIN" "$_SB_TX_UNIT")
+    # 只有独立的在线安装会替换已有快捷命令。
+    if [[ ${VT_SB_FROM_TOOLBOX:-} != 1 && ${VT_SB_OFFLINE:-false} != true ]]; then
+      _SB_TX_FILES+=("$INSTALL_PATH")
+    fi
   fi
   _SB_TX_DIR=$(mktemp -d "${SB_CONF_DIR}/.sb-recovery.XXXXXX") || return 1
   _CLEANUP_FILES+=("$_SB_TX_DIR")
@@ -631,7 +659,14 @@ rollback_sb_transaction() {
     systemctl daemon-reload || failed=true
   fi
   if [[ "$failed" == false && "$_SB_TX_RUNNING" == true ]]; then
-    restart_singbox_checked || failed=true
+    # 候选服务触发 systemd 启动限流时，先解除限制再恢复原运行状态。
+    if [[ "$_SB_TX_MANAGER" == systemd &&
+          $(systemctl show --property=Result --value sing-box 2>/dev/null) == start-limit-hit ]] &&
+        ! systemctl reset-failed sing-box; then
+      failed=true
+    else
+      restart_singbox_checked || failed=true
+    fi
   fi
   if [[ "$failed" == true ]]; then
     sb_error "sing-box 回滚未完成，备份位于 ${_SB_TX_DIR}。请检查 $(service_log_hint)。"
@@ -846,13 +881,17 @@ apply_sb_config() {
 install_shortcut_cmd() {
   [[ ${VT_SB_FROM_TOOLBOX:-} != 1 ]] || return 0
   if [[ "$(realpath "$0" 2>/dev/null)" == "$INSTALL_PATH" ]]; then return; fi
+  if [[ ${VT_SB_OFFLINE:-false} == true && ( -e "$INSTALL_PATH" || -L "$INSTALL_PATH" ) ]]; then
+    return 0
+  fi
   local tmp_script remote_ver
   tmp_script=$(mktemp "${INSTALL_PATH}.install.XXXXXX") || {
     sb_error "无法创建快捷命令安装临时文件。"
     return 1
   }
   _CLEANUP_FILES+=("$tmp_script")
-  if curl -fL --progress-bar -o "$tmp_script" --connect-timeout 8 --max-time 20 "$(fresh_script_url)" \
+  if [[ ${VT_SB_OFFLINE:-false} != true ]] &&
+      curl -fL --progress-bar -o "$tmp_script" --connect-timeout 8 --max-time 20 "$(fresh_script_url)" \
       && validate_script_candidate "$tmp_script"; then
     remote_ver=$(grep '^SCRIPT_VERSION=' "$tmp_script" | head -1 | cut -d'"' -f2)
     if ! version_is_older "$remote_ver" "$SCRIPT_VERSION"; then
@@ -866,8 +905,17 @@ install_shortcut_cmd() {
     sb_warn "远端脚本 v${remote_ver} 低于当前 v${SCRIPT_VERSION}，改用当前脚本安装。"
   fi
   if [[ -f "$0" ]] && validate_script_candidate "$0"; then
-    if ! cp "$0" "$tmp_script" || ! chmod 755 "$tmp_script" \
-        || ! mv -f "$tmp_script" "$INSTALL_PATH"; then
+    if ! cp "$0" "$tmp_script" || ! chmod 755 "$tmp_script"; then
+      sb_error "快捷命令本地安装失败，现有文件未被覆盖。"
+      return 1
+    fi
+    if [[ ${VT_SB_OFFLINE:-false} == true ]]; then
+      ln -T -- "$tmp_script" "$INSTALL_PATH" || {
+        [[ -e "$INSTALL_PATH" || -L "$INSTALL_PATH" ]] && return 0
+        sb_error "快捷命令本地安装失败，现有文件未被覆盖。"
+        return 1
+      }
+    elif ! mv -f "$tmp_script" "$INSTALL_PATH"; then
       sb_error "快捷命令本地安装失败，现有文件未被覆盖。"
       return 1
     fi
@@ -880,16 +928,15 @@ install_shortcut_cmd() {
 
 install_singbox() {
   sb_heading '安装或更新核心'
-  init_meta_if_missing || return 1
-  init_config_if_missing || return 1
 
   local arch
-  arch=$(map_arch_sb)
+  arch=$(map_arch_sb) || return 1
 
-  local latest_tag=""
-  local latest_ver=""
+  local offline=${VT_SB_OFFLINE:-false} latest_tag="" latest_ver=""
 
-  if [[ -n "$PINNED_SB_VERSION" ]]; then
+  if [[ "$offline" == true ]]; then
+    latest_ver=$LOCAL_SB_VERSION
+  elif [[ -n "$PINNED_SB_VERSION" ]]; then
     if ! [[ "$PINNED_SB_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
       sb_error "固定版本格式无效（${PINNED_SB_VERSION}）。"
       return 1
@@ -910,14 +957,20 @@ install_singbox() {
   local curr_ver
   curr_ver=$(get_current_sb_ver)
 
-  if [[ -z "$PINNED_SB_VERSION" && "$curr_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] &&
-     version_is_older "$latest_ver" "$curr_ver"; then
-    sb_error "拒绝核心降级：远端稳定版 ${latest_ver} 低于当前 ${curr_ver}。"
+  local current_release="$curr_ver"
+  if [[ "$offline" == true && "$curr_ver" =~ ^([0-9]+\.[0-9]+\.[0-9]+) ]]; then
+    current_release=${BASH_REMATCH[1]}
+  fi
+  if [[ ( "$offline" == true || -z "$PINNED_SB_VERSION" ) &&
+        "$current_release" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] &&
+     version_is_older "$latest_ver" "$current_release"; then
+    sb_error "拒绝核心降级：安装版本 ${latest_ver} 低于当前 ${curr_ver}。"
     return 1
   fi
 
-  if [[ "$curr_ver" == "$latest_ver" ]]; then
+  if [[ "$offline" != true && "$curr_ver" == "$latest_ver" ]]; then
     printf '已是目标版本 v%s，正在验证配置和服务。\n' "$curr_ver"
+    init_meta_if_missing && init_config_if_missing || return 1
     local current_check
     current_check=$("$SB_BIN" check -c "$SB_CONF_FILE" 2>&1) || {
       sb_error "现有配置无法通过 sing-box ${curr_ver} 校验，已取消重启。"
@@ -928,39 +981,57 @@ install_singbox() {
     return $?
   fi
 
-  printf '正在下载 sing-box v%s（%s）…\n' "$latest_ver" "$arch"
-  local asset_name
+  local asset_name url expected_digest="" actual_digest
   asset_name=$(get_release_asset_name "$latest_ver" "$arch")
-  local url="https://github.com/SagerNet/sing-box/releases/download/${latest_tag}/${asset_name}"
   local tmp_tgz tmp_dir
   tmp_tgz=$(mktemp /tmp/sb.tgz.XXXXXX) || return 1
   _CLEANUP_FILES+=("$tmp_tgz")
   tmp_dir=$(mktemp -d /tmp/sb.dir.XXXXXX) || return 1
   _CLEANUP_FILES+=("$tmp_dir")
 
-  if ! curl -fL --progress-bar --connect-timeout 15 --max-time 120 "${url}?t=$(date +%s)" -o "$tmp_tgz"; then
-    # 旧版 sing-box 尚未单列 musl 资产，当时的通用 Linux 构建为静态链接。
-    if [[ "$asset_name" == *-musl.tar.gz ]]; then
-      asset_name="sing-box-${latest_ver}-linux-${arch}.tar.gz"
-      url="https://github.com/SagerNet/sing-box/releases/download/${latest_tag}/${asset_name}"
-      sb_warn '该版本缺少独立 musl 安装包，正在尝试通用静态构建。'
-      if ! curl -fL --progress-bar --connect-timeout 15 --max-time 120 "${url}?t=$(date +%s)" -o "$tmp_tgz"; then
+  if [[ "$offline" == true ]]; then
+    local bundle_dir=${VT_SB_BUNDLE_DIR:-} archive
+    if [[ -z "$bundle_dir" ]]; then
+      bundle_dir=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
+      if [[ ! -e "$bundle_dir/$asset_name" ]]; then bundle_dir=$PWD; fi
+    fi
+    archive="$bundle_dir/$asset_name"
+    if [[ ! -f "$archive" ]]; then
+      sb_error "未找到 sing-box 安装包，请将 ${asset_name} 放入本地目录：${bundle_dir}。"
+      return 1
+    fi
+    expected_digest=$(local_release_asset_digest "$asset_name") || {
+      sb_error "该 sing-box 安装包缺少预置校验值。"
+      return 1
+    }
+    cp -- "$archive" "$tmp_tgz" || { sb_error "无法读取本地 sing-box 安装包：${archive}。"; return 1; }
+    printf '使用本地 sing-box 安装包：%s\n' "$asset_name"
+  else
+    printf '正在下载 sing-box v%s（%s）…\n' "$latest_ver" "$arch"
+    url="https://github.com/SagerNet/sing-box/releases/download/${latest_tag}/${asset_name}"
+    if ! download_sb_release "$url" "$tmp_tgz"; then
+      # 旧版 sing-box 尚未单列 musl 资产，当时的通用 Linux 构建为静态链接。
+      if [[ "$asset_name" == *-musl.tar.gz ]]; then
+        asset_name="sing-box-${latest_ver}-linux-${arch}.tar.gz"
+        url="https://github.com/SagerNet/sing-box/releases/download/${latest_tag}/${asset_name}"
+        sb_warn '该版本缺少独立 musl 安装包，正在尝试通用静态构建。'
+        if ! download_sb_release "$url" "$tmp_tgz"; then
+          sb_error "下载失败：${url}"
+          return 1
+        fi
+      else
         sb_error "下载失败：${url}"
         return 1
       fi
-    else
-      sb_error "下载失败：${url}"
-      return 1
     fi
+    expected_digest=$(get_release_asset_digest "$latest_tag" "$asset_name") || expected_digest=""
   fi
 
   printf '正在校验安装包…\n'
-  local expected_digest actual_digest
-  expected_digest=$(get_release_asset_digest "$latest_tag" "$asset_name") || expected_digest=""
   if [[ -n "$expected_digest" ]]; then
     actual_digest=$(openssl dgst -sha256 "$tmp_tgz" 2>/dev/null | awk '{print $NF}')
     if [[ "$actual_digest" != "$expected_digest" ]]; then
-      sb_error "下载文件 SHA-256 校验失败，拒绝安装。"
+      sb_error "安装包 SHA-256 校验失败，拒绝安装。"
       return 1
     fi
     sb_success '发行包 SHA-256 校验通过。'
@@ -995,6 +1066,7 @@ install_singbox() {
     return 1
   fi
 
+  init_meta_if_missing && init_config_if_missing || return 1
   local candidate_check
   candidate_check=$("$extracted" check -c "$SB_CONF_FILE" 2>&1) || {
     sb_error "现有配置无法通过 sing-box ${candidate_ver} 校验，已取消替换核心。"
@@ -1007,6 +1079,10 @@ install_singbox() {
     return 0
   fi
   return 1
+}
+
+download_sb_release() {
+  curl -fL --progress-bar --connect-timeout 15 --max-time 120 "${1}?t=$(date +%s)" -o "$2"
 }
 
 apply_sb_core() {
@@ -1147,48 +1223,65 @@ validate_reality_target() {
 pick_sni() {
   local sni idx target i default_idx=1 manual_target=""
   local manual=$(( ${#SNI_LIST[@]} + 1 ))
+  if ! command -v curl >/dev/null 2>&1; then
+    sb_error 'Reality 目标验证需要 curl，请从当前软件源安装 curl 和 CA 证书。'
+    return 1
+  fi
   while true; do
-    sb_heading '选择 Reality 目标' >&2
-    i=0
-    for sni in "${SNI_LIST[@]}"; do
-      i=$((i + 1))
-      sb_option "$i" "$sni" >&2
-    done
-    sb_option "$manual" '手动输入' >&2
-    sb_option 0 '取消添加' >&2
-    if ! read -rp "请选择编号（默认 ${default_idx}）： " idx; then
-      echo "输入已结束，已取消添加节点，返回主菜单。" >&2
-      return 2
-    fi
-    idx=$(strip_cr "$idx")
-    [[ -n "$idx" ]] || idx=$default_idx
-    if [[ ! "$idx" =~ ^[0-9]+$ || ${#idx} -gt 2 ]]; then
-      sb_warn '无效选项，请按菜单输入编号。'
-      continue
-    fi
-    idx=$((10#$idx))
-    if [[ "$idx" -eq 0 ]]; then
-      echo "已取消添加节点，返回主菜单。" >&2
-      return 2
-    elif [[ "$idx" -ge 1 && "$idx" -le "${#SNI_LIST[@]}" ]]; then
-      target="${SNI_LIST[$((idx-1))]}"
-    elif [[ "$idx" -eq "$manual" ]]; then
-      if ! read -rp "请输入域名（${manual_target:-如 www.apple.com}，0 返回）： " target; then
+    if [[ ${VT_SB_OFFLINE:-false} == true ]]; then
+      if ! read -rp '请输入可达的 Reality 目标域名（TLS 1.3 / HTTP/2，0 返回）： ' target; then
         echo "输入已结束，已取消添加节点，返回主菜单。" >&2
         return 2
       fi
       target=$(strip_cr "$target")
-      if [[ "$target" == "0" ]]; then
-        echo "已返回 Reality 目标选择。" >&2
+      if [[ "$target" == 0 ]]; then return 2; fi
+      if [[ -z "$target" ]]; then
+        sb_warn '请输入目标域名，或输入 0 返回。'
         continue
       fi
-      [[ -n "$target" ]] || target=$manual_target
-      manual_target=$target
     else
-      sb_warn '无效选项，请按菜单输入编号。'
-      continue
+      sb_heading '选择 Reality 目标' >&2
+      i=0
+      for sni in "${SNI_LIST[@]}"; do
+        i=$((i + 1))
+        sb_option "$i" "$sni" >&2
+      done
+      sb_option "$manual" '手动输入' >&2
+      sb_option 0 '取消添加' >&2
+      if ! read -rp "请选择编号（默认 ${default_idx}）： " idx; then
+        echo "输入已结束，已取消添加节点，返回主菜单。" >&2
+        return 2
+      fi
+      idx=$(strip_cr "$idx")
+      [[ -n "$idx" ]] || idx=$default_idx
+      if [[ ! "$idx" =~ ^[0-9]+$ || ${#idx} -gt 2 ]]; then
+        sb_warn '无效选项，请按菜单输入编号。'
+        continue
+      fi
+      idx=$((10#$idx))
+      if [[ "$idx" -eq 0 ]]; then
+        echo "已取消添加节点，返回主菜单。" >&2
+        return 2
+      elif [[ "$idx" -ge 1 && "$idx" -le "${#SNI_LIST[@]}" ]]; then
+        target="${SNI_LIST[$((idx-1))]}"
+      elif [[ "$idx" -eq "$manual" ]]; then
+        if ! read -rp "请输入域名（${manual_target:-如 www.apple.com}，0 返回）： " target; then
+          echo "输入已结束，已取消添加节点，返回主菜单。" >&2
+          return 2
+        fi
+        target=$(strip_cr "$target")
+        if [[ "$target" == "0" ]]; then
+          echo "已返回 Reality 目标选择。" >&2
+          continue
+        fi
+        [[ -n "$target" ]] || target=$manual_target
+        manual_target=$target
+      else
+        sb_warn '无效选项，请按菜单输入编号。'
+        continue
+      fi
+      default_idx=$idx
     fi
-    default_idx=$idx
     printf '正在验证 Reality 目标：%s\n' "$target" >&2
     if validate_reality_target "$target"; then
       sb_success 'Reality 目标验证通过。' >&2
@@ -1924,8 +2017,7 @@ maintenance_menu() {
   while true; do
     sb_heading '组件维护'
     if [[ ${VT_SB_OFFLINE:-} == true ]]; then
-      sb_option 1 '检查或更新核心（需联网）' "$YELLOW"
-      sb_option 2 '更新管理脚本（需联网）' "$YELLOW"
+      sb_option 1 '从本地安装或更新核心'
     elif [[ -x "$SB_BIN" ]]; then
       sb_option 1 '检查或更新核心'
       sb_option 2 '更新管理脚本'
@@ -1936,14 +2028,15 @@ maintenance_menu() {
     sb_option 3 '卸载 sing-box' "$RED"
     sb_option 0 '返回 sing-box 管理'
     read_sb_choice || return 0
-    if [[ ${VT_SB_OFFLINE:-} == true && "$REPLY" == [12] ]]; then
-      sb_warn '该操作需要访问 GitHub。'
-      pause_to_menu
-      continue
-    fi
     case "$REPLY" in
       1) run_menu_action '安装或更新核心' with_sb_lock install_singbox; pause_to_menu ;;
-      2) run_menu_action '更新管理脚本' with_sb_lock update_script; pause_to_menu ;;
+      2)
+        if [[ ${VT_SB_OFFLINE:-} == true ]]; then
+          sb_warn '无效选项，请按菜单输入编号。'
+        else
+          run_menu_action '更新管理脚本' with_sb_lock update_script
+          pause_to_menu
+        fi ;;
       3) run_menu_action '卸载 sing-box' with_sb_lock uninstall_all; pause_to_menu ;;
       0) return 0 ;;
       *) sb_warn '无效选项，请按菜单输入编号。' ;;
@@ -1952,13 +2045,15 @@ maintenance_menu() {
 }
 
 prepare_sb_menu() {
-  init_meta_if_missing && init_config_if_missing || return 1
   if [[ ! -x "$SB_BIN" ]]; then
     printf '正在安装 sing-box 核心…\n'
     install_singbox || return 1
-  elif ! migrate_config_if_needed; then
-    sb_error '配置迁移失败，请查看上方诊断。'
-    pause_to_menu
+  else
+    init_meta_if_missing && init_config_if_missing || return 1
+    if ! migrate_config_if_needed; then
+      sb_error '配置迁移失败，请查看上方诊断。'
+      pause_to_menu
+    fi
   fi
 }
 
@@ -1979,11 +2074,18 @@ main_menu() {
   done
 }
 
-if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+sb_main() {
+  case "${1:-}" in
+    --offline) VT_SB_OFFLINE=true; shift ;;
+    --help|-h) printf '用法：bash sb.sh [--offline]\n'; return 0 ;;
+  esac
+  if (( $# )); then sb_error '用法：bash sb.sh [--offline]'; return 2; fi
   configure_menu_colors
   check_root
   require_service_manager || exit 1
   check_deps
   with_sb_lock prepare_sb_menu || exit 1
   main_menu
-fi
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then sb_main "$@"; fi

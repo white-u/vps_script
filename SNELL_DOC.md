@@ -2,17 +2,24 @@
 
 `snell` 管理 Snell v6 多端口实例，支持独立 PSK、导出 Surge 客户端配置，以及查看各实例的服务状态和日志。适用于使用 systemd 和 glibc 的 amd64、arm64 Linux，包括 Debian、Ubuntu 和 RHEL 系发行版。
 
-## 安装
+## 公网安装
 
-以 root 在 Bash 中运行，或从 `vt → 代理服务 → Snell` 进入。在线首次运行时，从 Surge 下载缺少的 v6 核心，系统依赖使用当前软件源。
+从 **vt → 代理服务 → Snell** 进入，首次安装从 Surge 下载核心。也可以用 root 运行下列命令。
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/white-u/vps_script/main/snell.sh)
 ```
 
-GitHub 不可达时，把 `snell.sh` 和 `vt.sh` 放在同一目录，运行 `bash vt.sh --offline`，按提示输入对应架构的 Surge 官方 ZIP 路径。也可直接运行 `bash snell.sh --offline`。本地安装支持管理脚本预置了校验值的官方 v6 包，目前为 v6.0.0 的 amd64、aarch64 包。[Surge 官方发布页](https://kb.nssurge.com/surge-knowledge-base/release-notes/snell)
+## 内网安装
 
-全新安装时填写首个实例的端口和可选备注。实例成功启动并监听后完成安装。输入 `0` 或结束输入可取消，启动失败会尝试恢复安装前的状态。
+把 `snell.sh` 和官方 ZIP 上传到内网工具箱的目录，从 **vt-intranet → 代理服务 → Snell** 进入，按提示填写 ZIP 路径。也可直接运行 `bash snell.sh --offline`。 [Surge 官方发布页](https://kb.nssurge.com/surge-knowledge-base/release-notes/snell)
+
+| 架构 | ZIP |
+| --- | --- |
+| amd64 | `snell-server-v6.0.0-linux-amd64.zip` |
+| arm64 | `snell-server-v6.0.0-linux-aarch64.zip` |
+
+首次安装需要填写首个实例的端口和可选备注。实例启动后完成安装。
 
 ## 使用
 

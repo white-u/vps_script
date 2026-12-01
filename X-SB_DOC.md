@@ -1,5 +1,7 @@
 # Xray 多协议管理
 
+`x-sb` 是独立入口。工具箱代理模块的用法见 [sing-box](SB_DOC.md) 和 [Snell](SNELL_DOC.md)。
+
 `x-sb` 管理 VLESS Vision REALITY、Shadowsocks 2022 节点，支持分享链接、SOCKS5 链式代理及路由设置。适用于使用 systemd 的 Debian/Ubuntu（amd64、arm64）。
 
 ## 安装

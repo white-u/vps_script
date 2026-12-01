@@ -4,13 +4,13 @@
 
 ## 安装
 
-在 Linux VPS 上以 root 在 Bash 中运行（需 `curl`），或从 `vt` 进入 PM。
+从 **vt → 流量管理 → 端口流量管理** 进入，或以 root 运行下列命令。
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/white-u/vps_script/main/pm.sh)
 ```
 
-GitHub 不可达时，可上传 `pm.sh` 后运行 `bash pm.sh`，或把它放在 `vt.sh` 同目录后通过 `bash vt.sh --offline` 打开。工具箱本地模式需要 PM v1.1.0 或以上，已有旧版时可上传新版脚本。系统依赖使用当前 APT 源。PM 通过 Cron 定时采样，菜单会提示系统 Cron 是否尚未运行。
+本地安装时，将 PM v1.1.0 或以上的 `pm.sh` 与 `vt.sh` 放在同一目录，运行 `bash vt.sh --offline`。也可直接运行 `bash pm.sh`。依赖从当前 APT 源安装，流量由 Cron 定时采样。
 
 ## 监控端口
 
@@ -30,8 +30,8 @@ GitHub 不可达时，可上传 `pm.sh` 后运行 `bash pm.sh`，或把它放在
 
 从主菜单选择 **4. 通知与推送**。
 
-- **Telegram 通知**。在 **1. 配置参数**填入 Bot Token、Chat ID、API 地址和配额提醒阈值，保存后自动开启。API 地址可输入 `default` 使用官方地址。通过 **3. 发送测试消息**可确认接收。
-- **Cloudflare 云端推送**。在 **1. 配置参数**填入以 `/api/push` 结尾的 Worker URL、Secret 和 Node Key。通过 **3. 立即测试推送**可手动上报。Worker 和 Telegram Bot 的设置见 [中控部署指南](部署教程.md)。
+- **Telegram 通知**填写 Bot Token、Chat ID、API 地址和配额提醒阈值。API 地址输入 `default` 使用官方地址。
+- **Cloudflare 云端推送**填写以 `/api/push` 结尾的 Worker URL、Secret 和 Node Key。 [中控部署指南](部署教程.md)
 
 两个子菜单都可切换通知开关或查看最近日志。PM 的完整日志位于 `/var/log/port_monitor.log`。
 

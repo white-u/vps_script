@@ -1,29 +1,39 @@
-# FW 端口转发
+# Realm 端口转发
 
-FW 使用 Realm 转发 TCP 和 UDP，支持查看服务状态、日志和规则连通性。目标须为 IPv4 地址。支持 Debian 10+、Ubuntu 20.04+ 及其他使用 systemd 和 glibc 2.28+ 的 Linux，架构为 amd64、arm64 和 armv7。
+Realm 支持 TCP 和 UDP 转发。两版使用独立的服务和配置，添加首条规则后启动服务。工具箱支持 Debian / Ubuntu（systemd，amd64 或 arm64）。
 
-## 安装
+## 公网安装
 
-以 root 在 Bash 中运行（需 `curl`），或从 `vt` 进入 FW。首次进入会安装 Realm 核心，添加首条转发规则后服务启动。
+从 **vt → 端口转发 → 公网 Realm 转发** 进入。首次安装从 GitHub 下载核心。也可以用 root 运行下列命令。
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/white-u/vps_script/main/fw.sh)
 ```
 
+## 内网安装
+
+从 [Realm v2.9.6 官方发行页](https://github.com/zhboner/realm/releases/tag/v2.9.6) 下载对应架构的压缩包，保留原名。
+
+| 架构 | 压缩包 |
+| --- | --- |
+| amd64 | `realm-x86_64-unknown-linux-gnu-glibc2.28.tar.gz` |
+| arm64 | `realm-aarch64-unknown-linux-gnu-glibc2.28.tar.gz` |
+
+把压缩包和 `fw-intranet.sh` 放进内网工具箱的上传目录，从 **vt-intranet → Realm 转发** 进入。也可直接运行 `bash fw-intranet.sh`。已安装时用 `fw-intranet install` 从本地包重装或更新核心。
+
 ## 使用
 
-运行 `fw` 后选择 **2. 添加转发规则**，填写本机监听端口、目标 IPv4、目标端口及可选备注。目标端口留空时与本机监听端口相同。请在主机防火墙和云安全组放行所需的 TCP/UDP 监听端口。添加或删除规则会短暂中断已有连接。
+选择 **2. 添加转发规则**，填写本机监听端口、目标地址、目标端口和可选备注。公网版目标填 IPv4，内网版可填 IPv4 或 IPv6。目标端口留空时使用本机监听端口。**4. 服务状态与日志**显示当前服务信息。
 
-菜单 **3. 测试转发规则**检查本机 TCP/UDP 监听和目标 TCP 连接。公网访问和 UDP 转发可通过外部客户端验证。菜单 **4. 服务状态与日志**可查看 Realm 状态和日志。
+添加或删除规则会短暂中断已有连接。两版的规则分别保存在 `/etc/realm/` 和 `/etc/realm-intranet/`。
 
 ```bash
 fw install                  # 安装或更新 Realm
-fw list                     # 查看规则
 fw add 44111 192.0.2.1 443 HK
-fw del 44111
-fw status
 fw update                   # 更新管理脚本
-fw uninstall                # 卸载并删除规则
+fw-intranet add 44112 2001:db8::1 443
+fw-intranet list
+fw-intranet status
 ```
 
-运行示例前请将 `192.0.2.1` 换成实际目标。卸载前可备份 `/etc/realm/`。手动添加的防火墙规则由管理员清理。
+将示例地址替换为实际目标。两版命令均支持 `list`、`del <监听端口>`、`status` 和 `uninstall`。

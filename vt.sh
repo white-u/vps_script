@@ -2,6 +2,7 @@
 # VPS 工具箱的菜单、组件调度和入口维护。
 
 VT_VERSION="1.2.0"
+VT_COMMAND=vt
 BIN_DIR=/usr/local/bin
 VT_LOCK_FILE=/run/vt-maintenance.lock
 SOURCE_URL=https://raw.githubusercontent.com/white-u/vps_script/main
@@ -205,12 +206,12 @@ install_script() (
                 fail "拒绝将 vt 从 v${current} 降级到 v${candidate}。"; return 1
             fi
             if [[ -x $target ]] && cmp -s "$tmp" "$target"; then
-                printf '已安装相同的 vt v%s。\n' "$current"
+                printf '已安装相同的 %s v%s。\n' "$VT_COMMAND" "$current"
                 return 0
             fi
         fi
         mv -fT -- "$tmp" "$target" || { fail "无法替换 $target，已保留原文件。"; return 1; }
-        printf '已安装 vt v%s（%s）。\n' "$candidate" "$target"
+        printf '已安装 %s v%s（%s）。\n' "$VT_COMMAND" "$candidate" "$target"
     else
         # 临时文件与目标位于同一目录，链接失败时保留并行安装或已有的目标。
         ln -T -- "$tmp" "$target" || { fail "无法安装 ${target}，现有文件保留。"; return 1; }
@@ -230,7 +231,7 @@ install_self() {
     local source=${BASH_SOURCE[0]}
     require_root || return 1
     [[ -f $source ]] || { fail '请先将 vt.sh 保存到本地文件，再安装 vt 命令。'; return 1; }
-    with_vt_lock install_script "$source" vt.sh "$BIN_DIR/vt" VT_VERSION true
+    with_vt_lock install_script "$source" vt.sh "$BIN_DIR/$VT_COMMAND" VT_VERSION true
 }
 
 update_self() {
@@ -253,23 +254,23 @@ remove_vt_file() {
     current=$(read_vt_version "$target") || { fail 'vt 文件已变化，未执行卸载。'; return 1; }
     [[ $current == "$expected" ]] || { fail 'vt 版本已变化，请重新确认卸载。'; return 1; }
     rm -- "$target" || { fail "无法移除 $target。"; return 1; }
-    printf '已卸载 vt 命令。\n'
+    printf '已卸载 %s 命令。\n' "$VT_COMMAND"
 }
 
 uninstall_self() {
-    local target="$BIN_DIR/vt" version
+    local target="$BIN_DIR/$VT_COMMAND" version
     require_root || return 1
     if [[ ! -e $target && ! -L $target ]]; then
-        printf 'vt 命令未安装。\n'
+        printf '%s 命令未安装。\n' "$VT_COMMAND"
         return 0
     fi
-    version=$(read_vt_version "$target") || { fail '无法确认该文件属于 vt，已保留。'; return 1; }
-    confirm "卸载 vt v$version（$target）？" || return 0
+    version=$(read_vt_version "$target") || { fail "无法确认该文件属于 $VT_COMMAND，已保留。"; return 1; }
+    confirm "卸载 $VT_COMMAND v$version（$target）？" || return 0
     with_vt_lock remove_vt_file "$target" "$version"
 }
 
 show_vt_version() {
-    local target="$BIN_DIR/vt" version state tone
+    local target="$BIN_DIR/$VT_COMMAND" version state tone
     if [[ ! -e $target && ! -L $target ]]; then
         state='未安装'; tone=33
     elif version=$(read_vt_version "$target"); then
@@ -404,9 +405,15 @@ pm_schedule_status() {
 
 show_status() {
     local component label unit state tone
+    local -a components=(sb snell fw pm tb)
+    if [[ $VT_COMMAND == vt-intranet ]]; then
+        components=(sb snell fw-intranet)
+    elif [[ $OFFLINE == true ]]; then
+        components=(sb snell fw fw-intranet pm tb)
+    fi
     menu_heading '组件状态'
     menu_rule
-    for component in sb snell fw fw-intranet pm tb; do
+    for component in "${components[@]}"; do
         case $component in
             sb) label=sing-box; unit=sing-box ;;
             snell) label=Snell; unit='snell@*.service' ;;
@@ -451,7 +458,16 @@ dispatch() (
         fi
     fi
     case $shortcut in
-        sb) export VT_SB_FROM_TOOLBOX=1 VT_SB_OFFLINE="$OFFLINE" ;;
+        sb)
+            export VT_SB_FROM_TOOLBOX=1 VT_SB_OFFLINE="$OFFLINE" VT_SB_BUNDLE_DIR="$SCRIPT_DIR"
+            if [[ $OFFLINE == true && -f ${source:-$target} ]]; then
+                local min_version=1.2.0
+                if [[ $VT_COMMAND == vt ]] && component_installed sb; then min_version=1.1.0; fi
+                if ! version=$(script_version "${source:-$target}" SCRIPT_VERSION) || version_is_older "$version" "$min_version"; then
+                    fail "sing-box 本地模式需要 sb.sh v${min_version} 或以上，请将新版脚本放到上传目录。"
+                    return 1
+                fi
+            fi ;;
         pm)
             export VT_PM_OFFLINE="$OFFLINE"
             if [[ $OFFLINE == true && -n $source ]]; then
@@ -503,14 +519,14 @@ dispatch() (
         "$target" || rc=$?
     elif [[ -n $shortcut && $shortcut != tb && $shortcut != fw-intranet ]]; then
         if [[ -z $source && $OFFLINE == true ]]; then
-            fail "本地模式缺少 ${file}，请上传至 vt.sh 同目录。"; return 1
+            fail "本地模式缺少 ${file}，请上传至 ${VT_COMMAND}.sh 同目录。"; return 1
         fi
         install_script "$source" "$file" "$target" SCRIPT_VERSION || return 1
         "$target" || rc=$?
     else
         if [[ -z $source ]]; then
             if [[ $OFFLINE == true ]]; then
-                fail "缺少 ${file}，请上传至 vt.sh 同目录。"; return 1
+                fail "缺少 ${file}，请上传至 ${VT_COMMAND}.sh 同目录。"; return 1
             fi
             tmp=$(mktemp "${TMPDIR:-/tmp}/vt-script.XXXXXX") || return 1
             trap 'rm -f -- "$tmp"' EXIT
@@ -528,7 +544,7 @@ dispatch() (
 
 first_install_needs_online() {
     case $1 in
-        sb|fw) return 0 ;;
+        fw) return 0 ;;
         tb) [[ -z $SCRIPT_DIR || ! -f $SCRIPT_DIR/tb.sh || ! -f $SCRIPT_DIR/traffic_balance.py ]] ;;
         *) return 1 ;;
     esac
@@ -556,8 +572,8 @@ show_proxy_option() {
     local number=$1 label=$2 shortcut=$3 state tone unit supervisor
     if ! component_installed "$shortcut"; then
         state=未安装
-        if [[ $OFFLINE == true ]] && first_install_needs_online "$shortcut"; then
-            state='首次安装需联网'
+        if [[ $OFFLINE == true ]]; then
+            state='首次安装需本地包'
         fi
     elif [[ $OS_ID == alpine && $shortcut == sb ]]; then
         if ! has_openrc || ! command -v pgrep >/dev/null; then
@@ -628,9 +644,15 @@ run_task() {
 }
 
 show_menu() {
-    menu_heading "VPS 工具箱 v${VT_VERSION}"
+    local title='VPS 工具箱 · 公网版'
+    if [[ $VT_COMMAND == vt-intranet ]]; then
+        title='VPS 工具箱 · 内网版'
+    elif [[ $OFFLINE == true ]]; then
+        title='VPS 工具箱'
+    fi
+    menu_heading "$title v${VT_VERSION}"
     printf '%s / %s\n' "$OS_NAME" "$ARCH"
-    if [[ $OFFLINE == true ]]; then
+    if [[ $OFFLINE == true && $VT_COMMAND == vt ]]; then
         menu_text 33 '本地模式'
         printf '\n'
     fi
@@ -640,9 +662,13 @@ show_menu() {
     else
         menu_option 1 '系统初始化'
         menu_option 2 '代理服务'
-        menu_option 3 '端口转发'
-        menu_option 4 '流量管理'
-        menu_option 5 '网络诊断'
+        if [[ $VT_COMMAND == vt-intranet ]]; then
+            menu_option 3 'Realm 转发'
+        else
+            menu_option 3 '端口转发'
+            menu_option 4 '流量管理'
+            menu_option 5 '网络诊断'
+        fi
         menu_option 9 '工具箱维护'
     fi
     printf '\n'
@@ -657,10 +683,10 @@ show_submenu() {
             menu_rule
             if [[ $OFFLINE == true ]]; then
                 menu_option 1 '公网版初始化（需联网）' 33
+                menu_option 2 '内网版初始化'
             else
                 menu_option 1 '公网版初始化'
-            fi
-            menu_option 2 '内网版初始化' ;;
+            fi ;;
         2)
             menu_heading '代理服务'
             menu_rule
@@ -670,7 +696,9 @@ show_submenu() {
             menu_heading '端口转发'
             menu_rule
             show_component_option 1 '公网 Realm 转发' fw
-            show_component_option 2 '内网 Realm 转发' fw-intranet ;;
+            if [[ $OFFLINE == true ]]; then
+                show_component_option 2 '内网 Realm 转发' fw-intranet
+            fi ;;
         4)
             menu_heading '流量管理'
             menu_rule
@@ -685,13 +713,15 @@ show_submenu() {
             show_vt_version
             menu_rule
             menu_option 1 '查看组件状态'
-            if [[ $OFFLINE == true ]]; then
-                menu_option 2 '更新 vt（需联网）' 33
-            else
-                menu_option 2 '在线更新 vt'
+            if [[ $VT_COMMAND == vt ]]; then
+                if [[ $OFFLINE == true ]]; then
+                    menu_option 2 '更新 vt（需联网）' 33
+                else
+                    menu_option 2 '在线更新 vt'
+                fi
             fi
-            menu_option 3 '卸载 vt' 31
-            menu_option 4 '从当前文件安装或更新 vt' ;;
+            menu_option 3 "卸载 $VT_COMMAND" 31
+            menu_option 4 "从当前文件安装或更新 $VT_COMMAND" ;;
     esac
     printf '\n'
     menu_option 0 '返回主菜单'
@@ -709,18 +739,25 @@ submenu() {
                 if [[ $OFFLINE == true ]]; then fail '本地模式下请使用内网版初始化。'
                 else run_task init.sh '开始公网版初始化？将更新系统软件包并进入系统配置'; fi
                 pause ;;
-            1:2) run_task init-intranet.sh '开始内网版初始化？将更新系统软件包并进入系统配置'; pause ;;
+            1:2)
+                if [[ $OFFLINE == true ]]; then
+                    run_task init-intranet.sh '开始内网版初始化？将更新系统软件包并进入系统配置'; pause
+                else menu_warn '无效选项，请按菜单输入编号。'; fi ;;
             2:1) open_component sb ' sing-box' || pause ;;
             2:2)
                 if [[ $OS_ID == alpine ]]; then menu_warn '无效选项，请按菜单输入编号。'
                 else open_component snell ' Snell' || pause; fi ;;
             3:1) open_component fw '公网 Realm 转发' || pause ;;
-            3:2) open_component fw-intranet '内网 Realm 转发' || pause ;;
+            3:2)
+                if [[ $OFFLINE == true ]]; then open_component fw-intranet '内网 Realm 转发' || pause
+                else menu_warn '无效选项，请按菜单输入编号。'; fi ;;
             4:1) open_component pm '端口流量管理（PM）' || pause ;;
             4:2) open_component tb '每日流量调节（TB）' || pause ;;
             5:1) dispatch network_audit.sh || pause ;;
             9:1) show_status; pause ;;
-            9:2) update_self; pause ;;
+            9:2)
+                if [[ $VT_COMMAND == vt ]]; then update_self; pause
+                else menu_warn '无效选项，请按菜单输入编号。'; fi ;;
             9:3) uninstall_self; pause ;;
             9:4) install_self; pause ;;
             *) menu_warn '无效选项，请按菜单输入编号。' ;;
@@ -738,6 +775,12 @@ main_menu() {
             2) submenu "$choice" ;;
             1|3|4|5|9)
                 if [[ $OS_ID == alpine ]]; then menu_warn '无效选项，请按菜单输入编号。'
+                elif [[ $VT_COMMAND == vt-intranet && $choice != 9 ]]; then
+                    case $choice in
+                        1) run_task init-intranet.sh '开始内网版初始化？将更新系统软件包并进入系统配置'; pause ;;
+                        3) open_component fw-intranet '内网 Realm 转发' || pause ;;
+                        *) menu_warn '无效选项，请按菜单输入编号。' ;;
+                    esac
                 else submenu "$choice"; fi ;;
             *) menu_warn '无效选项，请按菜单输入编号。' ;;
         esac
@@ -745,6 +788,17 @@ main_menu() {
 }
 
 show_help() {
+    if [[ $VT_COMMAND == vt-intranet ]]; then
+        cat <<'HELP'
+用法：bash vt-intranet.sh [--install | --help | --version]
+      vt-intranet --bundle <目录>
+  --install  从本地文件安装或更新 /usr/local/bin/vt-intranet
+  --bundle   从指定目录读取组件脚本和安装包
+  --help     显示帮助
+  --version  显示版本
+HELP
+        return
+    fi
     cat <<'HELP'
 用法：bash vt.sh [--offline | --install | --help | --version]
   --offline  本地模式，vt 只使用已安装命令及 vt.sh 同目录的脚本
@@ -756,6 +810,11 @@ HELP
 
 main() {
     if terminal_has_color; then MENU_COLOR=true; else MENU_COLOR=false; fi
+    if [[ $VT_COMMAND == vt-intranet && ${1:-} == --bundle ]]; then
+        if (( $# != 2 )) || [[ -z $2 ]]; then fail '请用 --bundle 指定一个本地目录。'; return 2; fi
+        SCRIPT_DIR=$(CDPATH= cd -- "$2" && pwd -P) || { fail "无法读取本地目录：$2"; return 1; }
+        shift 2
+    fi
     if (( $# > 1 )); then fail '参数过多，请使用 --help 查看用法。'; return 2; fi
     case ${1:-} in
         --help|-h) show_help; return 0 ;;
@@ -767,10 +826,19 @@ main() {
     if (( BASH_VERSINFO[0] < 4 )); then fail '需要 Bash 4 或以上版本。'; return 1; fi
     read_platform || return 1
     if [[ ${1:-} == --install ]]; then install_self; return $?; fi
-    if [[ -f ${BASH_SOURCE[0]} ]]; then
-        SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
+    if [[ -z $SCRIPT_DIR && -f ${BASH_SOURCE[0]} ]]; then
+        SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
     fi
     main_menu
 }
 
-if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi
+intranet_main() {
+    VT_COMMAND=vt-intranet
+    OFFLINE=true
+    main "$@"
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    if [[ ${0##*/} == vt-intranet ]]; then intranet_main "$@"
+    else main "$@"; fi
+fi
