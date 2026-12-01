@@ -1,8 +1,9 @@
 #!/bin/bash
 # VPS 工具箱的菜单、组件调度和入口维护。
 
-VT_VERSION="1.1.0"
+VT_VERSION="1.2.0"
 BIN_DIR=/usr/local/bin
+VT_LOCK_FILE=/run/vt-maintenance.lock
 SOURCE_URL=https://raw.githubusercontent.com/white-u/vps_script/main
 PM_CONFIG_DIR=/etc/port_monitor
 TB_CONFIG_DIR=/etc/traffic-balance
@@ -140,17 +141,33 @@ validate_script_file() {
     bash -n -- "$file"
 }
 
+read_vt_version() {
+    local file=$1
+    [[ -f $file && ! -L $file ]] || return 1
+    grep -Fxq 'main_menu() {' "$file" || return 1
+    validate_script_file "$file" VT_VERSION >/dev/null 2>&1 || return 1
+    script_version "$file" VT_VERSION
+}
+
 version_is_older() {
     local i candidate_part current_part
-    local IFS=.
+    local IFS=. LC_ALL=C
     local -a candidate current
     read -ra candidate <<< "$1"
     read -ra current <<< "$2"
     for ((i=0; i<${#candidate[@]} || i<${#current[@]}; i++)); do
         candidate_part=${candidate[i]:-0}
         current_part=${current[i]:-0}
-        ((10#$candidate_part < 10#$current_part)) && return 0
-        ((10#$candidate_part > 10#$current_part)) && return 1
+        candidate_part=${candidate_part#"${candidate_part%%[!0]*}"}
+        current_part=${current_part#"${current_part%%[!0]*}"}
+        if (( ${#candidate_part} != ${#current_part} )); then
+            (( ${#candidate_part} < ${#current_part} ))
+            return
+        fi
+        if [[ $candidate_part != "$current_part" ]]; then
+            [[ $candidate_part < $current_part ]]
+            return
+        fi
     done
     return 1
 }
@@ -165,64 +182,108 @@ download_script() {
 install_script() (
     local source=$1 file=$2 target=$3 key=$4 replace=${5:-false}
     local tmp candidate current
-    mkdir -p -- "$BIN_DIR" || return 1
-    tmp=$(mktemp "${target}.install.XXXXXX") || return 1
+    mkdir -p -- "$BIN_DIR" || { fail "无法创建命令目录 $BIN_DIR。"; return 1; }
+    tmp=$(mktemp "${target}.install.XXXXXX") || { fail '无法创建安装临时文件。'; return 1; }
     trap 'rm -f -- "$tmp"' EXIT
     if [[ -n $source ]]; then
-        cp -- "$source" "$tmp" || return 1
+        cp -- "$source" "$tmp" || { fail "无法读取 $file。"; return 1; }
     else
         download_script "$file" "$tmp" || return 1
     fi
     validate_script_file "$tmp" "$key" || { fail "${file} 校验失败，现有文件保留。"; return 1; }
-    chmod 755 "$tmp" || return 1
+    chmod 755 "$tmp" || { fail '无法设置命令权限。'; return 1; }
     if [[ $replace == true ]]; then
-        candidate=$(script_version "$tmp" "$key") || return 1
+        candidate=$(read_vt_version "$tmp") || { fail '安装文件不是有效的 vt 脚本。'; return 1; }
         if [[ -z $source ]] && version_is_older "$candidate" "$VT_VERSION"; then
             fail "拒绝从当前 vt v${VT_VERSION} 降级到 v${candidate}。"; return 1
         fi
-        if [[ -f $target ]]; then
-            current=$(script_version "$target" "$key") || {
-                fail "无法识别 $target 的版本，现有文件保留。"; return 1;
+        if [[ -e $target || -L $target ]]; then
+            current=$(read_vt_version "$target") || {
+                fail "无法确认 $target 属于 vt，已保留原文件。"; return 1;
             }
             if version_is_older "$candidate" "$current"; then
                 fail "拒绝将 vt 从 v${current} 降级到 v${candidate}。"; return 1
             fi
-            if cmp -s "$tmp" "$target"; then
+            if [[ -x $target ]] && cmp -s "$tmp" "$target"; then
                 printf '已安装相同的 vt v%s。\n' "$current"
                 return 0
             fi
         fi
-        mv -fT -- "$tmp" "$target" || return 1
+        mv -fT -- "$tmp" "$target" || { fail "无法替换 $target，已保留原文件。"; return 1; }
+        printf '已安装 vt v%s（%s）。\n' "$candidate" "$target"
     else
         # 临时文件与目标位于同一目录，链接失败时保留并行安装或已有的目标。
         ln -T -- "$tmp" "$target" || { fail "无法安装 ${target}，现有文件保留。"; return 1; }
+        printf '已安装 %s。\n' "$target"
     fi
-    printf '已安装 %s。\n' "$target"
 )
+
+with_vt_lock() {
+    command -v flock >/dev/null || { fail '缺少 flock，请从当前软件源安装 util-linux 后重试。'; return 1; }
+    {
+        flock -n 9 || { fail '有其他 vt 维护操作正在执行，请稍后重试。'; return 1; }
+        "$@"
+    } 9>>"$VT_LOCK_FILE"
+}
 
 install_self() {
     local source=${BASH_SOURCE[0]}
     require_root || return 1
     [[ -f $source ]] || { fail '请先将 vt.sh 保存到本地文件，再安装 vt 命令。'; return 1; }
-    install_script "$source" vt.sh "$BIN_DIR/vt" VT_VERSION true
+    with_vt_lock install_script "$source" vt.sh "$BIN_DIR/vt" VT_VERSION true
 }
 
 update_self() {
     require_root || return 1
-    [[ $OFFLINE == false ]] || { fail '本地模式下，请上传新版本 vt.sh 后使用 --install。'; return 1; }
-    [[ -f $BIN_DIR/vt ]] || { fail '请先安装 vt 命令。'; return 1; }
-    install_script '' vt.sh "$BIN_DIR/vt" VT_VERSION true && printf '重新运行 vt 即可使用已安装版本。\n'
+    [[ $OFFLINE == false ]] || { fail '本地模式请上传新版 vt.sh，再运行 bash vt.sh --install。'; return 1; }
+    with_vt_lock update_installed_vt
+}
+
+update_installed_vt() {
+    if [[ ! -e $BIN_DIR/vt && ! -L $BIN_DIR/vt ]]; then
+        fail '请先安装 vt 命令。'
+        return 1
+    fi
+    read_vt_version "$BIN_DIR/vt" >/dev/null || { fail '无法确认该文件属于 vt，已保留。'; return 1; }
+    install_script '' vt.sh "$BIN_DIR/vt" VT_VERSION true
+}
+
+remove_vt_file() {
+    local target=$1 expected=$2 current
+    current=$(read_vt_version "$target") || { fail 'vt 文件已变化，未执行卸载。'; return 1; }
+    [[ $current == "$expected" ]] || { fail 'vt 版本已变化，请重新确认卸载。'; return 1; }
+    rm -- "$target" || { fail "无法移除 $target。"; return 1; }
+    printf '已卸载 vt 命令。\n'
 }
 
 uninstall_self() {
+    local target="$BIN_DIR/vt" version
     require_root || return 1
-    if [[ ! -e $BIN_DIR/vt && ! -L $BIN_DIR/vt ]]; then
+    if [[ ! -e $target && ! -L $target ]]; then
         printf 'vt 命令未安装。\n'
         return 0
     fi
-    script_version "$BIN_DIR/vt" VT_VERSION >/dev/null || { fail '无法确认该文件属于 vt，已保留。'; return 1; }
-    confirm "卸载 $BIN_DIR/vt 吗？" || return 0
-    rm -- "$BIN_DIR/vt" && printf '已卸载 vt 命令。\n'
+    version=$(read_vt_version "$target") || { fail '无法确认该文件属于 vt，已保留。'; return 1; }
+    confirm "卸载 vt v$version（$target）？" || return 0
+    with_vt_lock remove_vt_file "$target" "$version"
+}
+
+show_vt_version() {
+    local target="$BIN_DIR/vt" version state tone
+    if [[ ! -e $target && ! -L $target ]]; then
+        state='未安装'; tone=33
+    elif version=$(read_vt_version "$target"); then
+        if [[ -x $target ]]; then
+            state="已安装 v$version"; tone=32
+        else
+            state="已安装 v$version（缺少执行权限）"; tone=33
+        fi
+    else
+        state='命令路径已占用'; tone=33
+    fi
+    printf '  当前 v%s · ' "$VT_VERSION"
+    menu_text "$tone" "$state"
+    printf '\n'
 }
 
 component_installed() {
@@ -254,7 +315,7 @@ has_shortcut() {
 }
 
 service_status() {
-    local unit=$1 state
+    local unit=$1 state line load='' active=''
     has_systemd || { printf '状态未知（systemd 不可用）'; return; }
     if [[ $unit == 'snell@*.service' ]]; then
         if state=$(systemctl list-units --all --plain --no-legend --no-pager "$unit" 2>&1); then
@@ -271,18 +332,31 @@ service_status() {
             elif [[ $failed == true ]]; then printf '已停止（有失败实例）'
             else printf '已停止'; fi
         else
-            printf '状态未知（%s）' "$state"
+            printf '状态未知（无法查询 Snell 实例）'
         fi
-    elif state=$(systemctl show --property=ActiveState --value "$unit" 2>&1); then
-        case $state in
-            active) printf '运行中' ;;
-            inactive) printf '已停止' ;;
-            failed) printf '已停止（服务失败）' ;;
-            *) printf '状态未知（%s）' "${state:-无服务状态}" ;;
-        esac
-    else
-        printf '状态未知（%s）' "${state:-systemd 查询失败}"
+        return
     fi
+    if ! state=$(systemctl show --property=LoadState --property=ActiveState "$unit" 2>/dev/null); then
+        printf '状态未知（systemd 查询失败）'
+        return
+    fi
+    while IFS= read -r line; do
+        case $line in
+            LoadState=*) load=${line#*=} ;;
+            ActiveState=*) active=${line#*=} ;;
+        esac
+    done <<< "$state"
+    case "$load:$active" in
+        not-found:*) printf '服务缺失' ;;
+        *:active) printf '运行中' ;;
+        masked:*) printf '服务已屏蔽' ;;
+        loaded:inactive) printf '已停止' ;;
+        loaded:failed) printf '已停止（服务失败）' ;;
+        loaded:activating) printf '启动中' ;;
+        loaded:deactivating) printf '停止中' ;;
+        loaded:reloading) printf '重载中' ;;
+        *) printf '状态未知（状态不可识别）' ;;
+    esac
 }
 
 traffic_status() {
@@ -301,7 +375,7 @@ traffic_status() {
         state=$(service_status cron)
         case $state in
             运行中) printf '已配置' ;;
-            已停止*) printf 'Cron 未运行' ;;
+            已停止*|服务缺失|服务已屏蔽) printf 'Cron 未运行' ;;
             *) printf '状态未知（Cron）' ;;
         esac
     else
@@ -309,9 +383,29 @@ traffic_status() {
     fi
 }
 
+pm_schedule_status() {
+    local jobs line task="* * * * * $BIN_DIR/pm --monitor"
+    if ! has_shortcut pm; then printf '管理程序缺失'; return; fi
+    if [[ $EUID != 0 ]]; then printf '已配置'; return; fi
+    if ! command -v crontab >/dev/null; then printf '状态未知（缺少 crontab）'; return; fi
+    if jobs=$(LC_ALL=C crontab -l 2>&1); then
+        while IFS= read -r line; do
+            if [[ $line == "$task" || $line == "$task >> "* ]]; then
+                printf '定时任务已登记'
+                return
+            fi
+        done <<< "$jobs"
+    elif [[ $jobs != 'no crontab for root' && $jobs != 'crontab: no crontab for root' ]]; then
+        printf '状态未知（无法读取 Cron 任务）'
+        return
+    fi
+    printf '未登记定时任务'
+}
+
 show_status() {
     local component label unit state tone
     menu_heading '组件状态'
+    menu_rule
     for component in sb snell fw fw-intranet pm tb; do
         case $component in
             sb) label=sing-box; unit=sing-box ;;
@@ -323,16 +417,16 @@ show_status() {
         esac
         if [[ $component == pm || $component == tb ]]; then
             state=$(traffic_status "$component")
-        elif component_config_inaccessible "$component"; then
-            state='状态未知（无法读取配置目录）'
+            if [[ $component == pm && $state == 已配置 ]]; then state=$(pm_schedule_status); fi
+            if [[ $state == '缺少本地安装文件' ]]; then state='未配置'; fi
         elif ! component_installed "$component"; then
             state=未安装
         else
             state=$(service_status "$unit")
         fi
         case $state in
-            运行中|已配置*) tone=32 ;;
-            状态未知*|Cron*|管理程序缺失|缺少本地安装文件|需\ root*) tone=33 ;;
+            运行中|已配置*|定时任务已登记) tone=32 ;;
+            状态未知*|Cron*|管理程序缺失|服务缺失|服务已屏蔽|未登记定时任务|需\ root*|启动中|停止中|重载中) tone=33 ;;
             已停止*失败*) tone=31 ;;
             *) tone= ;;
         esac
@@ -347,6 +441,15 @@ dispatch() (
     local file=$1 shortcut=${2:-} source= tmp= rc=0
     local target="$BIN_DIR/$shortcut" version installed_version tb_use_launcher=false
     if [[ -n $SCRIPT_DIR && -f $SCRIPT_DIR/$file ]]; then source=$SCRIPT_DIR/$file; fi
+    if [[ $file == network_audit.sh ]]; then
+        export VT_NETWORK_OFFLINE="$OFFLINE"
+        if [[ $OFFLINE == true && -n $source ]]; then
+            if ! version=$(script_version "$source" SCRIPT_VERSION) || version_is_older "$version" 1.1.0; then
+                fail '本地模式需要新版 network_audit.sh，请上传到 vt.sh 同目录。'
+                return 1
+            fi
+        fi
+    fi
     case $shortcut in
         sb) export VT_SB_FROM_TOOLBOX=1 VT_SB_OFFLINE="$OFFLINE" ;;
         pm)
@@ -579,15 +682,16 @@ show_submenu() {
             menu_option 1 '链路检测' ;;
         9)
             menu_heading '工具箱维护'
+            show_vt_version
             menu_rule
             menu_option 1 '查看组件状态'
             if [[ $OFFLINE == true ]]; then
                 menu_option 2 '更新 vt（需联网）' 33
             else
-                menu_option 2 '更新 vt'
+                menu_option 2 '在线更新 vt'
             fi
             menu_option 3 '卸载 vt' 31
-            menu_option 4 '安装 vt 命令' ;;
+            menu_option 4 '从当前文件安装或更新 vt' ;;
     esac
     printf '\n'
     menu_option 0 '返回主菜单'
@@ -614,7 +718,7 @@ submenu() {
             3:2) open_component fw-intranet '内网 Realm 转发' || pause ;;
             4:1) open_component pm '端口流量管理（PM）' || pause ;;
             4:2) open_component tb '每日流量调节（TB）' || pause ;;
-            5:1) run_task network_audit.sh '开始链路检测？' || pause ;;
+            5:1) dispatch network_audit.sh || pause ;;
             9:1) show_status; pause ;;
             9:2) update_self; pause ;;
             9:3) uninstall_self; pause ;;

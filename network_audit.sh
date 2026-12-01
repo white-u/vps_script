@@ -1,97 +1,27 @@
 #!/bin/bash
+# 中转机与落地机之间的链路诊断。
+SCRIPT_VERSION="1.1.0"
+OFFLINE=${VT_NETWORK_OFFLINE:-false}
+GREEN='\033[32m'
+YELLOW='\033[33m'
+RED='\033[31m'
+CYAN='\033[36m'
+RESET='\033[0m'
+if [[ ! -t 1 || -z ${TERM:-} || $TERM == dumb || $TERM == *-mono || ${NO_COLOR+x} ]]; then
+    GREEN='' YELLOW='' RED='' CYAN='' RESET=''
+fi
+export LC_ALL=C
 
-# ====================================================
-# 脚本名称: network_audit.sh
-# 功能: 中转机与落地机之间的链路多维深度测试
-# 版本: v1.0.0
-# ====================================================
+heading() { printf '\n%b%s%b\n' "$CYAN" "$*" "$RESET"; }
+warn() { printf '%b警告：%s%b\n' "$YELLOW" "$*" "$RESET" >&2; }
+fail() { printf '%b错误：%s%b\n' "$RED" "$*" "$RESET" >&2; return 1; }
 
-# 颜色定义
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[0;33m'
-BLUE='\033[0;34m'
-CYAN='\033[0;36m'
-PLAIN='\033[0m'
-
-# 汇总数据变量
-SUMMARY_LATENCY_SMALL="N/A"
-SUMMARY_LATENCY_LARGE="N/A"
-SUMMARY_RATIO="N/A"
-SUMMARY_LOSS="N/A"
-SUMMARY_QOS_CONCLUSION="N/A"
-SUMMARY_FWD_BW="未测试"
-SUMMARY_FWD_RETR="N/A"
-SUMMARY_REV_BW="未测试"
-SUMMARY_REV_RETR="N/A"
-
-# iperf3 结果解析函数
-# Linux sender 行: ... 333 Mbits/sec  21422  sender  (NF=10)
-# macOS sender 行: ... 333 Mbits/sec  sender         (NF=9)
-parse_iperf_bw() {
-    local output="$1"
-    local role="$2"   # sender 或 receiver
-    local line
-    line=$(echo "$output" | grep "$role" | tail -1)
-    local nf
-    nf=$(echo "$line" | awk '{print NF}')
-    if [ "$role" = "sender" ]; then
-        if [ "$nf" -ge 10 ]; then
-            # Linux: 有 Retr 列
-            echo "$line" | awk '{print $(NF-3), $(NF-2)}'
-        else
-            # macOS: 无 Retr 列
-            echo "$line" | awk '{print $(NF-2), $(NF-1)}'
-        fi
-    else
-        # receiver 行两平台格式相同，均无 Retr
-        echo "$line" | awk '{print $(NF-2), $(NF-1)}'
-    fi
-}
-
-parse_iperf_retr() {
-    local output="$1"
-    local line
-    line=$(echo "$output" | grep 'sender' | tail -1)
-    local nf
-    nf=$(echo "$line" | awk '{print NF}')
-    if [ "$nf" -ge 10 ]; then
-        echo "$line" | awk '{print $(NF-1)}'
-    else
-        echo "N/A"
-    fi
-}
-
-# iputils 的 -W 单位为秒，macOS 为毫秒；同时限制整个预检的运行时间。
-ping_check() {
-    case "$(uname -s)" in
-        Darwin) ping -c 1 -W 3000 -t 3 "$1" &>/dev/null ;;
-        *) ping -c 1 -W 3 -w 3 "$1" &>/dev/null ;;
-    esac
-}
-
-analyze_qos() {
-    SUMMARY_RATIO="N/A"
-    SUMMARY_QOS_CONCLUSION="⚠️ 测量不完整，无法评估 QoS"
-    if [[ ! "$S_AVG" =~ ^[0-9]+([.][0-9]+)?$ || ! "$L_AVG" =~ ^[0-9]+([.][0-9]+)?$ ]] \
-        || ! awk -v s="$S_AVG" -v l="$L_AVG" 'BEGIN {exit !(s > 0 && l > 0)}'; then
-        echo -e "${YELLOW}${SUMMARY_QOS_CONCLUSION}${PLAIN}"
-        return 0
-    fi
-    local ratio
-    if ! ratio=$(awk -v s="$S_AVG" -v l="$L_AVG" 'BEGIN {printf "%.2f", l / s}'); then
-        echo -e "${RED}延迟计算失败，无法评估 QoS${PLAIN}" >&2
-        return 1
-    fi
-    SUMMARY_RATIO=$ratio
-    printf '小包延迟: %s ms | 大包延迟: %s ms\n延迟比例: %s 倍\n' "$S_AVG" "$L_AVG" "$ratio"
-    printf '去程丢包率: %s\n' "$SUMMARY_LOSS"
-    if awk -v ratio="$ratio" 'BEGIN {exit !(ratio > 1.2)}'; then
-        SUMMARY_QOS_CONCLUSION="❌ 大包延迟升高，疑似 QoS 或链路拥塞"
-    else
-        SUMMARY_QOS_CONCLUSION="✅ 未见明显大包延迟升高（不代表无丢包或无 QoS）"
-    fi
-    printf '%s\n' "$SUMMARY_QOS_CONCLUSION"
+read_input() {
+    local input_value
+    printf '%s' "$1"
+    IFS= read -r input_value || { printf '\n'; return 1; }
+    if [[ ! -t 0 ]]; then printf '\n'; fi
+    printf -v "$2" '%s' "${input_value//$'\r'/}"
 }
 
 valid_ipv4() {
@@ -100,7 +30,7 @@ valid_ipv4() {
     [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
     IFS=. read -ra octets <<< "$ip"
     for octet in "${octets[@]}"; do
-        # 拒绝前导零，避免不同工具按八进制解释同一地址。
+        # 拒绝有歧义的前导零。
         [[ "$octet" == 0 || "$octet" != 0* ]] || return 1
         ((10#$octet <= 255)) || return 1
     done
@@ -130,8 +60,21 @@ valid_ip() {
     fi
 }
 
+valid_target() {
+    local name=${1%.} label
+    local -a labels
+    if valid_ip "$1"; then return 0; fi
+    [[ -n "$name" && ${#name} -le 253 && "$name" != .* && "$name" != *..* && "$name" != *. ]] || return 1
+    [[ ! "$name" =~ ^[0-9.]+$ ]] || return 1
+    IFS=. read -ra labels <<< "$name"
+    for label in "${labels[@]}"; do
+        [[ "$label" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ ]] || return 1
+    done
+}
+
 get_public_ip() {
     local endpoint ip
+    command -v curl >/dev/null || { warn '缺少 curl，请手动填写回程目标'; return 1; }
     for endpoint in https://ipconfig.io https://ifconfig.me; do
         if ip=$(curl -q -fsSL --proto '=https' --proto-redir '=https' \
             --connect-timeout 5 --max-time 10 "$endpoint" 2>/dev/null) && valid_ip "$ip"; then
@@ -139,153 +82,193 @@ get_public_ip() {
             return 0
         fi
     done
+    warn '查询公网 IP 失败，请手动填写回程目标'
     return 1
 }
 
-print_return_command() {
-    valid_ip "$1" || return 1
-    # 在落地机上同样先下载、检查，再执行；下载失败不会被管道掩盖。
-    printf '%s' '(installer=$(mktemp) || exit; trap '\''rm -f "$installer"'\'' EXIT; curl -q -fsSL --proto "=https" --proto-redir "=https" --connect-timeout 10 --max-time 30 -o "$installer" https://nxtrace.org/nt && test -s "$installer" && bash -n "$installer" && bash "$installer") && nexttrace -g cn '
-    printf '%q\n' "$1"
-}
-
-clear
-echo -e "${BLUE}====================================================${PLAIN}"
-echo -e "${BLUE}       中转链路全能审计 (Relay <-> Exit)            ${PLAIN}"
-echo -e "${BLUE}====================================================${PLAIN}"
-
-# 自动获取本机公网 IP
-if ! LOCAL_IP=$(get_public_ip); then
-    echo -e "${YELLOW}警告: 无法自动获取本机公网 IP${PLAIN}"
-    read -p "请手动输入本机公网 IPv4 或 IPv6 (用于回程检测指令生成): " LOCAL_IP
-    if ! valid_ip "$LOCAL_IP"; then
-        echo -e "${RED}错误: 本机 IP 格式无效${PLAIN}"
-        exit 1
+ensure_tools() {
+    local answer
+    local -a packages=()
+    command -v "$1" >/dev/null || packages+=(iputils-ping)
+    if ! command -v "$2" >/dev/null && { [[ "$OFFLINE" == true ]] || ! command -v nexttrace >/dev/null; }; then
+        packages+=(traceroute)
     fi
-fi
-echo -e "本机公网 IP: ${GREEN}${LOCAL_IP}${PLAIN}"
-
-# 用户输入目标
-read -p "请输入落地服务器 IP 或域名: " TARGET
-if [ -z "$TARGET" ]; then
-    echo -e "${RED}错误: 目标 IP 不能为空${PLAIN}"
-    exit 1
-fi
-
-# --- 目标可达性预检 ---
-echo -e "\n${YELLOW}正在预检目标可达性...${PLAIN}"
-if ! ping_check "$TARGET"; then
-    echo -e "${RED}错误: 目标 ${TARGET} 不可达，请检查 IP 或网络连接${PLAIN}"
-    exit 1
-fi
-echo -e "${GREEN}目标可达，开始测试${PLAIN}"
-
-# --- 1. 去程 QoS 与丢包探测 ---
-echo -e "\n${YELLOW}[1/4] 正在探测去程质量 (QoS 识别)...${PLAIN}"
-
-echo -n "正在发送小包 (64B)... "
-if ! PING_S_OUT=$(ping -s 64 -c 10 -q "$TARGET" 2>/dev/null); then
-    echo -e "${RED}失败：小包测量失败，已停止评估${PLAIN}"
-    exit 1
-fi
-S_AVG=$(echo "$PING_S_OUT" | tail -1 | awk -F '/' '{print $5}' | tr -d ' ')
-if [ -z "$S_AVG" ]; then
-    echo -e "${RED}失败：目标不可达或不响应 ICMP${PLAIN}"
-    exit 1
-fi
-echo -e "${GREEN}${S_AVG} ms${PLAIN}"
-SUMMARY_LATENCY_SMALL="${S_AVG} ms"
-
-# 修复: 用 -E 替代 -P，兼容 macOS BSD grep
-S_LOSS=$(echo "$PING_S_OUT" | grep -Eo '[0-9]+% packet loss' | grep -Eo '^[0-9]+')
-[ -z "$S_LOSS" ] && S_LOSS="N/A"
-# 修复: N/A 时不拼接 %
-[ "$S_LOSS" = "N/A" ] && SUMMARY_LOSS="N/A" || SUMMARY_LOSS="${S_LOSS}%"
-
-echo -n "正在发送大包 (1400B)... "
-L_AVG=""
-if L_PING_OUT=$(ping -s 1400 -c 10 -q "$TARGET" 2>/dev/null); then
-    L_AVG=$(printf '%s\n' "$L_PING_OUT" | tail -1 | awk -F '/' '{print $5}' | tr -d ' ')
-fi
-if [[ "$L_AVG" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
-    echo -e "${GREEN}${L_AVG} ms${PLAIN}"
-    SUMMARY_LATENCY_LARGE="${L_AVG} ms"
-else
-    echo -e "${RED}失败：大包无有效测量结果${PLAIN}"
-    SUMMARY_LATENCY_LARGE="测试失败"
-fi
-analyze_qos || exit 1
-
-# --- 2. 路由分析 ---
-echo -e "\n${YELLOW}[2/4] 正在分析去程路由路径...${PLAIN}"
-if command -v nexttrace &>/dev/null; then
-    nexttrace -g cn --dot-server aliyun "$TARGET"
-else
-    echo -e "${YELLOW}未检测到 NextTrace，使用标准 traceroute${PLAIN}"
-    traceroute -n -m 30 "$TARGET"
-fi
-
-# --- 3. 回程测试指令生成 ---
-echo -e "\n${BLUE}====================================================${PLAIN}"
-echo -e "${YELLOW}[3/4] 关键：回程路径检测 (Exit -> Relay)${PLAIN}"
-echo -e "请【登录落地机】执行以下一键检测指令以确认路由对称性："
-echo -e "----------------------------------------------------"
-print_return_command "$LOCAL_IP" || exit 1
-echo -e "----------------------------------------------------"
-
-# --- 4. 吞吐量压测 (iperf3) ---
-echo -e "\n${YELLOW}[4/4] 吞吐量与稳定性压测${PLAIN}"
-read -p "是否运行 10 秒吞吐量压测? (需要落地机已开启 iperf3 -s) [y/n]: " RUN_IPERF
-
-if [[ "$RUN_IPERF" =~ ^[Yy]$ ]]; then
-    if ! command -v iperf3 &>/dev/null; then
-        echo -e "${RED}错误: 未找到 iperf3，请先安装 (apt install iperf3 / yum install iperf3)${PLAIN}"
-    else
-        read -p "请输入 iperf3 端口 (默认 5201): " PORT
-        PORT=${PORT:-5201}
-
-        # 正向压测
-        echo -e "\n${GREEN}正在进行正向压测 (中转 -> 落地，10秒，单线程)...${PLAIN}"
-        echo -e "${YELLOW}提示: 连接失败请检查落地机防火墙是否开放了 ${PORT} 端口${PLAIN}"
-        FWD_OUT=$(iperf3 -c "$TARGET" -p "$PORT" -t 10 -P 1 --connect-timeout 5000 2>&1)
-        echo "$FWD_OUT"
-        SUMMARY_FWD_BW=$(parse_iperf_bw "$FWD_OUT" "sender")
-        SUMMARY_FWD_RETR=$(parse_iperf_retr "$FWD_OUT")
-        [ -z "$SUMMARY_FWD_BW" ] && SUMMARY_FWD_BW="连接失败"
-
-        # 反向压测
-        read -p "是否进行反向压测 (落地 -> 中转，测试下载方向带宽)? [y/n]: " RUN_REVERSE
-        if [[ "$RUN_REVERSE" =~ ^[Yy]$ ]]; then
-            echo -e "\n${GREEN}正在进行反向压测 (落地 -> 中转，10秒，单线程)...${PLAIN}"
-            REV_OUT=$(iperf3 -c "$TARGET" -p "$PORT" -t 10 -P 1 -R --connect-timeout 5000 2>&1)
-            echo "$REV_OUT"
-            SUMMARY_REV_BW=$(parse_iperf_bw "$REV_OUT" "receiver")
-            SUMMARY_REV_RETR=$(parse_iperf_retr "$REV_OUT")
-            [ -z "$SUMMARY_REV_BW" ] && SUMMARY_REV_BW="连接失败"
+    if (("${#packages[@]}")); then
+        if [[ -f /etc/debian_version && $EUID == 0 ]] && command -v apt-get >/dev/null; then
+            if read_input "通过当前 APT 源安装 ${packages[*]}？[y/N] " answer && [[ $answer == [yY] ]]; then
+                apt-get update || warn 'APT 索引刷新失败，尝试使用现有索引'
+                apt-get install -y "${packages[@]}" || warn '依赖安装失败，请检查 APT 软件源'
+            fi
+        else
+            warn "缺少工具：${packages[*]}。Debian/Ubuntu 可用 apt-get install ${packages[*]}"
         fi
     fi
-fi
+}
 
-# --- 汇总报告 ---
-echo -e "\n${BLUE}====================================================${PLAIN}"
-echo -e "${BLUE}                   📊 测试汇总报告                   ${PLAIN}"
-echo -e "${BLUE}====================================================${PLAIN}"
-echo -e "${CYAN}  测试时间  :${PLAIN} $(date '+%Y-%m-%d %H:%M:%S')"
-echo -e "${CYAN}  中转机 IP :${PLAIN} ${LOCAL_IP}"
-echo -e "${CYAN}  落地机 IP :${PLAIN} ${TARGET}"
-echo -e "${BLUE}----------------------------------------------------${PLAIN}"
-echo -e "${CYAN}  【延迟 & QoS】${PLAIN}"
-echo -e "  小包延迟   : ${SUMMARY_LATENCY_SMALL}"
-echo -e "  大包延迟   : ${SUMMARY_LATENCY_LARGE}"
-if [[ "$SUMMARY_RATIO" == N/A ]]; then
-    echo -e "  延迟比例   : N/A"
-else
-    echo -e "  延迟比例   : ${SUMMARY_RATIO} 倍"
-fi
-echo -e "  去程丢包   : ${SUMMARY_LOSS}"
-echo -e "  QoS 结论   : ${SUMMARY_QOS_CONCLUSION}"
-echo -e "${BLUE}----------------------------------------------------${PLAIN}"
-echo -e "${CYAN}  【吞吐量】${PLAIN}"
-echo -e "  正向带宽   : ${SUMMARY_FWD_BW}  (重传: ${SUMMARY_FWD_RETR})"
-echo -e "  反向带宽   : ${SUMMARY_REV_BW}  (重传: ${SUMMARY_REV_RETR})"
-echo -e "${BLUE}====================================================${PLAIN}"
+ping_measure() {
+    local cmd=$1 target=$2 size=$3 platform=$4 output
+    if [[ "$platform" == Darwin ]]; then
+        if [[ "$cmd" == ping6 ]]; then
+            output=$(run_bounded 15 "$cmd" -s "$size" -c 10 -q "$target" 2>&1) || true
+        else
+            output=$("$cmd" -s "$size" -c 10 -W 2000 -t 12 -q "$target" 2>&1) || true
+        fi
+    else
+        output=$(run_bounded 15 "$cmd" -s "$size" -c 10 -W 2 -w 12 -q "$target" 2>&1) || true
+    fi
+
+    local avg loss
+    avg=$(awk '/min\/avg\/max/ { sub(/^.*= /, ""); split($0, rtt, "/"); print rtt[2] }' <<< "$output")
+    loss=$(awk -F ', ' '{ for(i=1;i<=NF;i++) if ($i ~ /% packet loss/) { sub(/ packet loss.*/, "", $i); print $i } }' <<< "$output")
+    if [[ -z $avg && -z $loss && -n $output ]]; then
+        warn "${size} B ICMP：${output%%$'\n'*}"
+    fi
+    printf '%s|%s\n' "${avg:-—}" "${loss:-—}"
+}
+
+run_bounded() {
+    local seconds=$1
+    shift
+    if command -v timeout >/dev/null; then timeout "$seconds" "$@"; else "$@"; fi
+}
+
+trace_route() {
+    local target=$1 trace=$2
+    if [[ "$OFFLINE" != true ]] && command -v nexttrace >/dev/null; then
+        if run_bounded 45 nexttrace -g cn --dot-server aliyun "$target"; then return 0; fi
+        warn 'NextTrace 未完成，尝试 traceroute'
+    fi
+    if command -v "$trace" >/dev/null; then
+        run_bounded 70 "$trace" -n -m 30 -q 1 -w 2 "$target" || warn '去程路由未完成'
+    else
+        warn "缺少 $trace，跳过去程路由"
+    fi
+}
+
+show_return_route() {
+    local source prompt='回程目标 IP（回车跳过）：'
+    if [[ "$OFFLINE" != true ]]; then prompt='回程目标 IP（输入 a 查询本机公网 IP，回车跳过）：'; fi
+    while read_input "$prompt" source && [[ -n $source ]]; do
+        if [[ "$OFFLINE" != true && $source == [aA] ]]; then
+            source=$(get_public_ip) || continue
+        fi
+        if valid_ip "$source"; then
+            printf '在落地机运行：traceroute -n %q\n' "$source"
+            return 0
+        fi
+        warn '请输入有效的 IPv4 或 IPv6 地址'
+    done
+}
+
+read_port() {
+    local value
+    while read_input 'iperf3 端口 [5201，0 跳过]：' value; do
+        value=${value:-5201}
+        value=${value#"${value%%[!0]*}"}
+        [[ -n $value ]] || return 1
+        if [[ $value =~ ^[0-9]{1,5}$ ]] && ((10#$value <= 65535)); then
+            printf -v "$1" '%d' "$((10#$value))"
+            return 0
+        fi
+        warn '端口须为 1～65535'
+    done
+    return 1
+}
+
+measure_speed() {
+    local label=$1 role=$2 target=$3 port=$4
+    shift 4
+    local output speed retrans rc detail
+    output=$(run_bounded 25 iperf3 -c "$target" -p "$port" -t 10 -P 1 --connect-timeout 5000 "$@" 2>&1) || {
+        rc=$?
+        detail=${output%%$'\n'*}
+        if (( rc == 124 )); then detail='测量超时'; fi
+        warn "${label}吞吐未完成：${detail:-退出码 $rc}"
+        return 1
+    }
+    speed=$(awk -v role="$role" '$NF == role {
+        for(i=2;i<NF;i++) if ($i ~ /bits\/sec$/) speed=$(i-1) " " $i
+    } END {if (speed != "") print speed}' <<< "$output")
+    retrans=$(awk '$NF == "sender" && $(NF-1) ~ /^[0-9]+$/ && $(NF-2) ~ /bits\/sec$/ {count=$(NF-1)}
+        END {if (count != "") print count}' <<< "$output")
+    if [[ -z $speed ]]; then
+        warn "${label}吞吐结果缺少带宽数据"
+        return 1
+    fi
+    printf '%b%s%b %s' "$GREEN" "$label" "$RESET" "$speed"
+    [[ -z $retrans ]] || printf ' · 重传 %s' "$retrans"
+    printf '\n'
+}
+
+throughput() {
+    local target=$1 port answer
+    read_input '运行 10 秒吞吐测量（落地机已运行 iperf3 -s）？[y/N] ' answer || return 0
+    [[ $answer == [yY] ]] || return 0
+    if ! command -v iperf3 >/dev/null; then
+        warn '缺少 iperf3。Debian/Ubuntu 可用 apt-get install iperf3'
+        return 0
+    fi
+    read_port port || return 0
+    measure_speed 正向 sender "$target" "$port" || true
+    if read_input '测量反向吞吐？[y/N] ' answer && [[ $answer == [yY] ]]; then
+        measure_speed 反向 receiver "$target" "$port" -R || true
+    fi
+}
+
+main() {
+    case "${1:-}" in
+        --offline) OFFLINE=true ;;
+        -h|--help) printf '用法：bash network_audit.sh [--offline]\n'; return 0 ;;
+        '') ;;
+        *) fail '用法：bash network_audit.sh [--offline]'; return 2 ;;
+    esac
+    if (($# > 1)); then fail '用法：bash network_audit.sh [--offline]'; return 2; fi
+
+    local target platform ping_cmd=ping trace_cmd=traceroute
+    local small large small_loss large_loss small_unit='' large_unit=''
+    heading "链路检测 · v${SCRIPT_VERSION}"
+    printf '%b--------------------------------%b\n' "$CYAN" "$RESET"
+    while true; do
+        read_input '落地机 IP 或域名（0 返回）：' target || return 0
+        [[ $target != 0 ]] || return 0
+        if valid_target "$target"; then break; fi
+        warn '请输入有效的 IP 地址或域名'
+    done
+
+    platform=$(uname -s) || return 1
+    if [[ "$platform" == Darwin && "$target" == *:* ]]; then
+        ping_cmd=ping6 trace_cmd=traceroute6
+    fi
+    ensure_tools "$ping_cmd" "$trace_cmd"
+
+    heading '延迟与丢包'
+    if command -v "$ping_cmd" >/dev/null; then
+        IFS='|' read -r small small_loss < <(ping_measure "$ping_cmd" "$target" 64 "$platform")
+        IFS='|' read -r large large_loss < <(ping_measure "$ping_cmd" "$target" 1400 "$platform")
+        [[ $small == '—' ]] || small_unit=' ms'
+        [[ $large == '—' ]] || large_unit=' ms'
+        printf '  64 B · RTT %s%s · 丢包 %s\n' "$small" "$small_unit" "$small_loss"
+        printf '1400 B · RTT %s%s · 丢包 %s\n' "$large" "$large_unit" "$large_loss"
+        if [[ "$small" =~ ^[0-9]+([.][0-9]+)?$ && "$large" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+            awk -v s="$small" -v l="$large" 'BEGIN {
+                if (s > 0) {
+                    ratio = l/s
+                    printf "大包 RTT 为小包的 %.2f 倍", ratio
+                    if (ratio > 1.2) printf "（可能受拥塞或 QoS 影响）"
+                    print ""
+                }
+            }'
+        fi
+    else
+        warn "缺少 $ping_cmd，跳过 ICMP 测量"
+    fi
+
+    heading '去程路由'
+    trace_route "$target" "$trace_cmd"
+    heading '回程路由'
+    show_return_route
+    heading '吞吐测量'
+    throughput "$target"
+}
+
+if [[ -z ${BASH_SOURCE[0]:-} || ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi
