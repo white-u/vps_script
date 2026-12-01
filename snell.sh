@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# Snell 多实例管理脚本 v1.0.0
+# Snell 多实例管理脚本
 # - 支持单机运行多个 Snell 实例 (不同端口)
 # - 支持 Systemd 模板化管理 (snell@port)
 # - 自动配置快捷命令 'snell'
@@ -23,9 +23,7 @@ trap 'exit 143' TERM
 CURRENT_ACTION="初始化"
 unexpected_error() {
     local rc=${1:-1} line=${2:-?}
-    printf '\n%b❌ 未预期错误: %s（第 %s 行，退出码 %s）%b\n' \
-        "${RED:-}" "${CURRENT_ACTION:-脚本执行}" "$line" "$rc" "${PLAIN:-}" >&2
-    echo "请保留以上信息，并执行: journalctl -xe --no-pager | tail -50" >&2
+    snell_error "${CURRENT_ACTION:-脚本执行}异常结束（第 $line 行，退出码 $rc）。"
 }
 trap 'unexpected_error "$?" "$LINENO"' ERR
 
@@ -34,10 +32,10 @@ RED="\033[31m"
 GREEN="\033[32m"
 YELLOW="\033[33m"
 BLUE="\033[36m"
-DIM="\033[2m"
+TITLE="\033[1;36m"
 PLAIN="\033[0m"
 
-SCRIPT_VERSION="1.0.0"
+SCRIPT_VERSION="1.1.0"
 SNELL_VERSION="" # 每次安装时从官方发布页解析
 RELEASE_URL="https://kb.nssurge.com/surge-knowledge-base/release-notes/snell.md"
 
@@ -47,6 +45,7 @@ SYSTEMD_DIR="/etc/systemd/system"
 SERVICE_FILE="${SYSTEMD_DIR}/snell@.service"
 DL_BASE="https://dl.nssurge.com/snell"
 USER_MARKER="${SNELL_CONF_DIR}/.user-created-by-snell-script"
+SNELL_LOCK_FILE=/run/snell-manager.lock
 
 # 旧版官方发行包 SHA256，用于校验及识别缺少元数据的旧安装
 SNELL_AMD64_ARCHIVE_SHA256="9bea1c2b9e35b73b31634856c04d18c393072b9e5dcde6a32781d8b8f908c539"
@@ -58,7 +57,13 @@ SNELL_AARCH64_BINARY_SHA256="c9e1cc1f1a86e7d2958f2bc41ff9dc668edf479455a651ea05c
 SCRIPT_PATH="/usr/local/bin/snell"
 # 脚本远程地址 (用于管道运行时自动下载安装快捷命令)
 SCRIPT_URL="https://raw.githubusercontent.com/white-u/vps_script/main/snell.sh"
-FIREWALL_BACKEND=""
+
+with_snell_lock() {
+    {
+        flock -n 9 || { snell_error '无法取得 Snell 管理锁，请稍后重试。'; return 1; }
+        "$@"
+    } 9>> "$SNELL_LOCK_FILE"
+}
 
 # 读取已安装的 Snell 主版本号
 get_installed_major_ver() {
@@ -101,106 +106,45 @@ get_installed_full_ver() {
 get_instance_status() {
     local port=$1
     if systemctl is-active --quiet "snell@${port}" 2>/dev/null; then
-        echo -e "${GREEN}运行中${PLAIN}"
+        printf '%b运行中%b\n' "$GREEN" "$PLAIN"
     else
-        echo -e "${RED}已停止${PLAIN}"
+        printf '%b已停止%b\n' "$YELLOW" "$PLAIN"
     fi
 }
 
 # ==================== 基础函数 ====================
-err() { echo -e "${RED}❌ 错误: $1${PLAIN}"; exit 1; }
-info() { echo -e "${GREEN}INFO: $1${PLAIN}"; }
-warn() { echo -e "${YELLOW}警告: $1${PLAIN}"; }
-read_prompt() {
-    local rc
-    if read "$@"; then return 0; else rc=$?; fi
-    if [[ "$rc" -ne 1 ]]; then
-        echo "读取输入失败（退出码 ${rc}）。" >&2
-        exit "$rc"
-    fi
-    echo
-    echo "输入已结束，退出管理。"
-    exit 0
+snell_diagnostic() {
+    local color=$1 label=$2
+    shift 2
+    [[ -t 2 ]] || color=''
+    printf '%b%s%b%s\n' "$color" "$label" "${color:+${PLAIN:-}}" "$*" >&2
 }
-
-strip_cr() { echo "${1//$'\r'/}"; }
-
-open_port() {
-    local port=$1 proto rc=0
-    local protocols=(tcp udp)
-    FIREWALL_BACKEND=""
-
-    if command -v ufw >/dev/null 2>&1; then
-        FIREWALL_BACKEND="ufw"
-        for proto in "${protocols[@]}"; do
-            ufw allow "${port}/${proto}" >/dev/null 2>&1 || rc=1
-        done
-    elif command -v firewall-cmd >/dev/null 2>&1; then
-        FIREWALL_BACKEND="firewalld"
-        for proto in "${protocols[@]}"; do
-            firewall-cmd --permanent --add-port="${port}/${proto}" >/dev/null 2>&1 || rc=1
-        done
-        firewall-cmd --reload >/dev/null 2>&1 || rc=1
-    elif command -v iptables >/dev/null 2>&1; then
-        FIREWALL_BACKEND="iptables"
-        for proto in "${protocols[@]}"; do
-            if ! iptables -C INPUT -p "$proto" --dport "$port" -j ACCEPT >/dev/null 2>&1; then
-                iptables -I INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || rc=1
-            fi
-        done
-        if command -v iptables-save >/dev/null 2>&1; then
-            mkdir -p /etc/iptables 2>/dev/null || true
-            iptables-save > /etc/iptables/rules.v4 2>/dev/null || rc=1
-        fi
-    fi
-    return "$rc"
+snell_error() { snell_diagnostic "${RED:-}" '错误：' "$@"; }
+err() { snell_error "$@"; exit 1; }
+info() { printf '%s\n' "$*"; }
+warn() { snell_diagnostic "$YELLOW" '警告：' "$@"; }
+snell_success() { printf '%b完成：%b%s\n' "$GREEN" "$PLAIN" "$*"; }
+snell_confirm() {
+    local answer
+    read -rp "$1 [y/N] " answer && [[ $(strip_cr "$answer") == [yY] ]]
 }
-
-close_port() {
-    local port=$1 proto rc=0
-    local protocols=(tcp udp)
-    FIREWALL_BACKEND=""
-
-    if command -v ufw >/dev/null 2>&1; then
-        FIREWALL_BACKEND="ufw"
-        for proto in "${protocols[@]}"; do
-            ufw --force delete allow "${port}/${proto}" >/dev/null 2>&1 || rc=1
-        done
-    elif command -v firewall-cmd >/dev/null 2>&1; then
-        FIREWALL_BACKEND="firewalld"
-        for proto in "${protocols[@]}"; do
-            firewall-cmd --permanent --remove-port="${port}/${proto}" >/dev/null 2>&1 || rc=1
-        done
-        firewall-cmd --reload >/dev/null 2>&1 || rc=1
-    elif command -v iptables >/dev/null 2>&1; then
-        FIREWALL_BACKEND="iptables"
-        for proto in "${protocols[@]}"; do
-            if iptables -C INPUT -p "$proto" --dport "$port" -j ACCEPT >/dev/null 2>&1; then
-                iptables -D INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || rc=1
-            fi
-        done
-        if command -v iptables-save >/dev/null 2>&1; then
-            iptables-save > /etc/iptables/rules.v4 2>/dev/null || rc=1
-        fi
-    fi
-    return "$rc"
-}
+strip_cr() { printf '%s\n' "${1//$'\r'/}"; }
 
 run_menu_action() {
     local label=$1
     shift
     local rc=0
     "$@" || rc=$?
-    [[ "$rc" != 2 || "$1" != add_instance ]] || return 2
+    [[ "$rc" != 2 ]] || return 0
     if [[ $rc -ne 0 ]]; then
-        echo -e "${RED}❌ ${label}失败（退出码 ${rc}），请查看上方错误信息。${PLAIN}" >&2
+        snell_error "${label}未完成（退出码 ${rc}）。"
     fi
     return 0
 }
 
 check_root() {
     if [[ $EUID -ne 0 ]]; then
-        err "请使用 root 用户运行此脚本: sudo bash snell.sh"
+        err '此操作需要 root 权限。'
     fi
 }
 
@@ -243,6 +187,7 @@ version_is_older() {
 
 # 同步快捷命令 (入口处调用, 确保 /usr/local/bin/snell 与运行版本一致)
 sync_script() {
+    [[ ${VT_SNELL_FROM_TOOLBOX:-} != 1 ]] || return 0
     local current_real target_real
     current_real=$(realpath "$0" 2>/dev/null || true)
     target_real=$(realpath "$SCRIPT_PATH" 2>/dev/null || true)
@@ -260,7 +205,7 @@ sync_script() {
 
     if [[ -f "$0" ]] && [[ "$(basename "$0")" != "bash" ]] && [[ "$(basename "$0")" != "sh" ]]; then
         cp "$0" "$tmp_script" 2>/dev/null || true
-    else
+    elif [[ ${VT_SNELL_OFFLINE:-false} != true ]]; then
         curl -fL --progress-bar -o "$tmp_script" --connect-timeout 8 --max-time 20 "$(fresh_script_url)" || true
     fi
 
@@ -311,7 +256,7 @@ resolve_latest_release() {
     local page links url version latest="" arch unused
     IFS=$'\t' read -r arch unused < <(get_stable_asset_info) || return 1
     if ! page=$(curl -fLsS --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 30 "$RELEASE_URL"); then
-        warn "无法读取 Snell 官方发布页，已取消更新。"
+        snell_error "无法读取 Snell 官方发布页，已取消更新。"
         return 1
     fi
     links=$(printf '%s\n' "$page" | grep -oE "https://dl[.]nssurge[.]com/snell/snell-server-v[0-9]+[.][0-9]+[.][0-9]+-linux-${arch}[.]zip" | sort -u) || true
@@ -321,12 +266,12 @@ resolve_latest_release() {
         if [[ -z "$latest" ]] || version_is_older "$latest" "$version"; then latest=$version; fi
     done <<< "$links"
     if [[ -z "$latest" ]]; then
-        warn "官方发布页未找到当前架构的有效版本，已取消更新。"
+        snell_error "官方发布页未找到当前架构的有效版本，已取消更新。"
         return 1
     fi
     SNELL_VERSION=$latest
     if [[ "${latest%%.*}" != 6 ]]; then
-        warn "检测到 Snell v${latest}，此主版本尚未适配，请先更新管理脚本。"
+        snell_error "检测到 Snell v${latest}，此主版本尚未适配，请先更新管理脚本。"
         return 1
     fi
     info "官方最新下载版本: v${SNELL_VERSION} (${arch})"
@@ -346,11 +291,16 @@ core_configs_need_migration() {
 
 # 依赖检查
 check_deps() {
-    local deps=(curl unzip ss sha256sum install realpath cmp find timeout getent useradd userdel groupdel)
-    local missing=() dep
+    local deps=(unzip ss sha256sum install realpath cmp find timeout flock getent useradd userdel groupdel)
+    local missing=() network_packages=() dep
+    if [[ ${VT_SNELL_OFFLINE:-false} != true ]]; then
+        deps+=(curl)
+        network_packages=(curl ca-certificates)
+    fi
     for dep in "${deps[@]}"; do
         command -v "$dep" &>/dev/null || missing+=("$dep")
     done
+    if (( ${#network_packages[@]} )) && [[ ! -s /etc/ssl/certs/ca-certificates.crt && ! -s /etc/pki/tls/certs/ca-bundle.crt ]]; then missing+=(ca-certificates); fi
     [[ ${#missing[@]} -eq 0 ]] && return 0
 
     info "安装必要依赖 (${missing[*]})..."
@@ -358,11 +308,11 @@ check_deps() {
         if ! apt-get update; then
             warn "部分 APT 软件源刷新失败；将使用现有索引继续安装依赖。请检查上方报错的软件源。"
         fi
-        apt-get install -y curl unzip iproute2 coreutils diffutils findutils libc-bin passwd || true
+        apt-get install -y "${network_packages[@]}" unzip iproute2 coreutils diffutils findutils util-linux libc-bin passwd || true
     elif [[ -f /etc/redhat-release ]]; then
         local rpm_pm=yum
         command -v dnf &>/dev/null && rpm_pm=dnf
-        "$rpm_pm" install -y curl unzip iproute coreutils diffutils findutils glibc-common shadow-utils || true
+        "$rpm_pm" install -y "${network_packages[@]}" unzip iproute coreutils diffutils findutils util-linux glibc-common shadow-utils || true
     else
         err "不支持当前系统的自动依赖安装，缺少: ${missing[*]}"
     fi
@@ -371,6 +321,7 @@ check_deps() {
     for dep in "${deps[@]}"; do
         command -v "$dep" &>/dev/null || missing+=("$dep")
     done
+    if (( ${#network_packages[@]} )) && [[ ! -s /etc/ssl/certs/ca-certificates.crt && ! -s /etc/pki/tls/certs/ca-bundle.crt ]]; then missing+=(ca-certificates); fi
     [[ ${#missing[@]} -eq 0 ]] || err "依赖安装失败，缺少: ${missing[*]}"
 }
 
@@ -386,7 +337,7 @@ remove_created_account() {
 ensure_snell_user() {
     local user_created=false had_conf_dir=false
     if [[ -L "$SNELL_CONF_DIR" || ( -e "$SNELL_CONF_DIR" && ! -d "$SNELL_CONF_DIR" ) ]]; then
-        warn "拒绝使用非普通目录: ${SNELL_CONF_DIR}"
+        snell_error "拒绝使用非普通目录: ${SNELL_CONF_DIR}"
         return 1
     fi
     [[ -d "$SNELL_CONF_DIR" ]] && had_conf_dir=true
@@ -394,7 +345,7 @@ ensure_snell_user() {
         local nologin_shell
         nologin_shell=$(command -v nologin 2>/dev/null || echo /usr/sbin/nologin)
         if ! useradd -r -U -s "$nologin_shell" snell; then
-            warn "创建 snell 系统用户失败"
+            snell_error "创建 snell 系统用户失败"
             return 1
         fi
         user_created=true
@@ -418,14 +369,14 @@ ensure_snell_user() {
         if [[ -e "$USER_MARKER" || -L "$USER_MARKER" ]]; then
             warn "用户归属标记已异常存在，未覆盖该文件。"
             [[ "$had_conf_dir" == "true" ]] || rmdir "$SNELL_CONF_DIR" >/dev/null 2>&1 || true
-            remove_created_account || warn "清理刚创建的 Snell 账户失败"
+            remove_created_account || snell_error "清理刚创建的 Snell 账户失败"
             return 1
         fi
         if ! : > "$USER_MARKER" || ! chown root:root "$USER_MARKER" || ! chmod 600 "$USER_MARKER"; then
             warn "记录 Snell 用户归属失败"
             rm -f "$USER_MARKER" || true
             [[ "$had_conf_dir" == "true" ]] || rmdir "$SNELL_CONF_DIR" >/dev/null 2>&1 || true
-            remove_created_account || warn "清理刚创建的 Snell 账户失败"
+            remove_created_account || snell_error "清理刚创建的 Snell 账户失败"
             return 1
         fi
     fi
@@ -452,19 +403,19 @@ secure_config_permissions() {
     shopt -u nullglob
     for conf in "${configs[@]+"${configs[@]}"}"; do
         if [[ ! -f "$conf" || -L "$conf" ]]; then
-            warn "拒绝处理非普通配置文件: ${conf}"
+            snell_error "拒绝处理非普通配置文件: ${conf}"
             return 1
         fi
         chown root:snell "$conf" || return 1
         chmod 640 "$conf" || return 1
     done
     if [[ -f "${SNELL_CONF_DIR}/.version" ]]; then
-        [[ ! -L "${SNELL_CONF_DIR}/.version" ]] || { warn "版本文件不能是符号链接"; return 1; }
+        [[ ! -L "${SNELL_CONF_DIR}/.version" ]] || { snell_error "版本文件不能是符号链接"; return 1; }
         chown root:root "${SNELL_CONF_DIR}/.version" || return 1
         chmod 644 "${SNELL_CONF_DIR}/.version" || return 1
     fi
     if [[ -f "$USER_MARKER" ]]; then
-        [[ ! -L "$USER_MARKER" ]] || { warn "用户归属标记不能是符号链接"; return 1; }
+        [[ ! -L "$USER_MARKER" ]] || { snell_error "用户归属标记不能是符号链接"; return 1; }
         chown root:root "$USER_MARKER" || return 1
         chmod 600 "$USER_MARKER" || return 1
     fi
@@ -523,6 +474,21 @@ rollback_core_install() {
     shift 6
     local active_ports=("$@") port failed=false
 
+    if [[ -n ${first_port:-} ]]; then
+        if [[ "$first_start_attempted" == true ]]; then
+            if ! systemctl stop "snell@$first_port" || ! systemctl disable "snell@$first_port"; then
+                snell_error "无法清理首次安装的实例 snell@$first_port。"
+                return 1
+            fi
+        fi
+        if [[ "$SNELL_CONF_DIR/$first_port.conf" -ef "$first_stage_config" ]]; then
+            rm -f -- "$SNELL_CONF_DIR/$first_port.conf" || failed=true
+        fi
+        if [[ -n "$first_stage_remark" && "$SNELL_CONF_DIR/.$first_port.remark" -ef "$first_stage_remark" ]]; then
+            rm -f -- "$SNELL_CONF_DIR/.$first_port.remark" || failed=true
+        fi
+    fi
+
     for port in "${active_ports[@]+"${active_ports[@]}"}"; do
         systemctl stop "snell@${port}" >/dev/null 2>&1 || true
     done
@@ -552,6 +518,11 @@ rollback_core_install() {
     for port in "${active_ports[@]+"${active_ports[@]}"}"; do
         systemctl start "snell@${port}" >/dev/null 2>&1 || failed=true
     done
+
+    if [[ "$had_conf_dir" == false ]]; then
+        rm -rf -- "$staged_conf_dir" || failed=true
+        rm -f -- "$new_version" || failed=true
+    fi
 
     if [[ "$had_user" == "false" ]]; then
         if [[ "$had_conf_dir" == "false" ]]; then
@@ -584,8 +555,8 @@ preserve_core_backup() {
 # 仅在停服/替换事务内使用；变量来自 install_core 的动态作用域。
 interrupt_core_install() {
     local rc=$1
-    trap '' INT TERM
-    warn "核心更新被中断，正在恢复更新前状态..."
+    trap '' INT TERM HUP
+    warn "核心安装或更新被中断，正在恢复原状态..."
     if rollback_core_install "$backup_dir" "$had_bin" "$had_service" "$had_version" \
         "$had_user" "$had_conf_dir" "${active_ports[@]+"${active_ports[@]}"}"; then
         warn "已恢复旧核心、配置及原运行状态。"
@@ -599,11 +570,30 @@ interrupt_core_install() {
 # 1. 安装/更新 Snell 核心二进制
 install_core() {
     CURRENT_ACTION="安装或更新 Snell 核心"
-    resolve_latest_release || return 1
-    local arch archive_sha binary_sha
+    local arch archive_sha binary_sha local_zip='' zip_name
+    if [[ ${VT_SNELL_OFFLINE:-false} == true ]]; then
+        read -rp 'Snell 官方 ZIP 路径（回车取消）： ' local_zip || return 2
+        local_zip=$(strip_cr "$local_zip")
+        [[ -n "$local_zip" ]] || return 2
+        zip_name=${local_zip##*/}
+        if [[ ! -f "$local_zip" || ! "$zip_name" =~ ^snell-server-v(6[.][0-9]+[.][0-9]+)-linux-(amd64|aarch64)[.]zip$ ]]; then
+            snell_error "请使用原文件名的 Snell v6 官方 Linux ZIP。"
+            return 1
+        fi
+        SNELL_VERSION=${BASH_REMATCH[1]}
+    else
+        resolve_latest_release || return 1
+    fi
     if ! IFS=$'\t' read -r arch archive_sha binary_sha < <(get_stable_asset_info) \
         || [[ -z "$arch" || -z "$archive_sha" || -z "$binary_sha" ]]; then
-        warn "当前架构没有 Snell v${SNELL_VERSION} 官方版本。"
+        snell_error "当前架构没有 Snell v${SNELL_VERSION} 官方版本。"
+        return 1
+    fi
+    if [[ -n "$local_zip" ]] && {
+        [[ "$zip_name" != "snell-server-v${SNELL_VERSION}-linux-${arch}.zip" ]] ||
+        [[ "$archive_sha" == "-" || "$binary_sha" == "-" ]]
+    }; then
+        snell_error "安装包架构不匹配，或管理脚本没有该版本的预置校验值。"
         return 1
     fi
 
@@ -620,22 +610,22 @@ install_core() {
         [[ "$installed_sha" =~ ^[a-f0-9]{64}$ ]] && binary_sha=$installed_sha
     fi
     local expected_service
-    expected_service=$(mktemp /tmp/snell_service.XXXXXX) || { warn "无法创建服务临时文件"; return 1; }
+    expected_service=$(mktemp /tmp/snell_service.XXXXXX) || { snell_error "无法创建服务临时文件"; return 1; }
     _CLEANUP_FILES+=("$expected_service")
-    write_service_candidate "$expected_service" || { warn "无法生成 systemd 服务"; return 1; }
+    write_service_candidate "$expected_service" || { snell_error "无法生成 systemd 服务"; return 1; }
 
     if [[ "$current_ver" == "$SNELL_VERSION" ]] \
         && [[ "$current_binary_sha" == "$binary_sha" ]] \
         && [[ -f "$SERVICE_FILE" ]] && cmp -s "$expected_service" "$SERVICE_FILE" \
         && ! core_configs_need_migration; then
         ensure_snell_user || return 1
-        secure_config_permissions || { warn "修复配置权限失败"; return 1; }
+        secure_config_permissions || { snell_error "修复配置权限失败"; return 1; }
         info "Snell v${SNELL_VERSION} 已是最新，无需更新。"
         return 0
     fi
 
     if [[ -n "$current_ver" && "${current_ver%%.*}" -gt "${SNELL_VERSION%%.*}" ]]; then
-        warn "官方页面版本低于已安装主版本，拒绝跨主版本降级，请检查官方发布页。"
+        snell_error "官方页面版本低于已安装主版本，拒绝跨主版本降级，请检查官方发布页。"
         return 1
     fi
     local current_is_newer=false
@@ -648,53 +638,46 @@ install_core() {
 
     if [[ -x "$SNELL_BIN" && -z "$current_ver" ]]; then
         warn "已安装核心版本未知，将使用官方版本 v${SNELL_VERSION} 替换。"
-        local confirm_unknown
-        read -rp " 是否继续? [y/N] " confirm_unknown || return 0
-        confirm_unknown=$(strip_cr "$confirm_unknown")
-        [[ "$confirm_unknown" =~ ^[yY]$ ]] || return 0
+        snell_confirm '替换当前核心？' || { printf '已取消。\n'; return 0; }
     elif [[ "$current_is_newer" == "true" ]]; then
         warn "当前为 v${current_ver}，官方最新版本为 v${SNELL_VERSION}；继续将切换版本。"
-        local confirm_stable
-        read -rp " 确认切换? [y/N] " confirm_stable || return 0
-        confirm_stable=$(strip_cr "$confirm_stable")
-        [[ "$confirm_stable" =~ ^[yY]$ ]] || return 0
+        snell_confirm '切换核心版本？' || { printf '已取消。\n'; return 0; }
     fi
 
     if [[ -n "$current_ver" && "${current_ver%%.*}" != "${SNELL_VERSION%%.*}" ]]; then
         warn "即将跨主版本升级至 v${SNELL_VERSION}，请同步升级 Surge 客户端并使用新的客户端配置。v6 不再支持旧 obfs 和 QUIC Proxy Mode。"
-        local confirm_major
-        read -rp " 确认升级? [y/N] " confirm_major || return 0
-        confirm_major=$(strip_cr "$confirm_major")
-        [[ "$confirm_major" =~ ^[yY]$ ]] || return 0
+        snell_confirm '升级核心？' || { printf '已取消。\n'; return 0; }
     fi
 
-    echo -e "${BLUE}>>> 准备安装 Snell v${SNELL_VERSION} (${arch})${PLAIN}"
+    snell_heading "安装或更新核心 · v${SNELL_VERSION} · ${arch}"
     local tmp_dir archive candidate
-    tmp_dir=$(mktemp -d /tmp/snell_install.XXXXXX) || { warn "无法创建安装临时目录"; return 1; }
+    tmp_dir=$(mktemp -d /tmp/snell_install.XXXXXX) || { snell_error "无法创建安装临时目录"; return 1; }
     _CLEANUP_FILES+=("$tmp_dir")
     archive="${tmp_dir}/snell.zip"
     candidate="${tmp_dir}/snell-server"
 
     local url="${DL_BASE}/snell-server-v${SNELL_VERSION}-linux-${arch}.zip"
-    if ! curl -fL --proto '=https' --proto-redir '=https' --progress-bar --connect-timeout 15 --max-time 120 -o "$archive" "$url"; then
-        warn "Snell 下载失败；现有核心和实例未改动。"
+    if [[ -n "$local_zip" ]]; then
+        cp -- "$local_zip" "$archive" || { snell_error "无法读取本地 Snell 安装包。"; return 1; }
+    elif ! curl -fL --proto '=https' --proto-redir '=https' --progress-bar --connect-timeout 15 --max-time 120 -o "$archive" "$url"; then
+        snell_error "Snell 下载失败；现有核心和实例未改动。"
         return 1
     fi
-    info "下载完成，正在校验官方发行包..."
+    info "正在校验 Snell 发行包..."
     if [[ "$archive_sha" != "-" ]] && ! printf '%s  %s\n' "$archive_sha" "$archive" | sha256sum -c - >/dev/null 2>&1; then
-        warn "Snell 官方发行包 SHA256 校验失败，已拒绝安装。"
+        snell_error "Snell 官方发行包 SHA256 校验失败，已拒绝安装。"
         return 1
     fi
     info "校验通过，正在解压并检查核心..."
     if ! unzip -tq "$archive" >/dev/null 2>&1 || ! unzip -q "$archive" snell-server -d "$tmp_dir" || [[ ! -s "$candidate" ]]; then
-        warn "Snell 发行包解压失败或缺少二进制。"
+        snell_error "Snell 发行包解压失败或缺少二进制。"
         return 1
     fi
     if [[ "$archive_sha" != "-" ]] && ! printf '%s  %s\n' "$binary_sha" "$candidate" | sha256sum -c - >/dev/null 2>&1; then
-        warn "Snell 二进制 SHA256 校验失败，已拒绝安装。"
+        snell_error "Snell 二进制 SHA256 校验失败，已拒绝安装。"
         return 1
     fi
-    chmod 755 "$candidate" || { warn "无法设置 Snell 二进制权限"; return 1; }
+    chmod 755 "$candidate" || { snell_error "无法设置 Snell 二进制权限"; return 1; }
 
     if [[ "$archive_sha" == "-" ]]; then
         warn "此版本尚无脚本预置 SHA256；来源依赖官方 HTTPS，ZIP 完整性检查不等同于发行方签名验证。"
@@ -715,29 +698,47 @@ install_core() {
     id -u snell &>/dev/null && had_user=true
     [[ -d "$SNELL_CONF_DIR" ]] && had_conf_dir=true
 
+    local first_port='' first_remark='' first_stage_config='' first_stage_remark='' first_start_attempted=false
+    if [[ "$had_bin" == false ]]; then
+        load_snell_instances || return 1
+        if (( ${#SNELL_PORTS[@]} == 0 )); then
+            info "首次安装需要创建并启动一个 Snell 实例。"
+            first_port=$(read_snell_port) || return $?
+            if [[ -e "$SNELL_CONF_DIR/$first_port.conf" || -L "$SNELL_CONF_DIR/$first_port.conf" ||
+                  -e "$SNELL_CONF_DIR/.$first_port.remark" || -L "$SNELL_CONF_DIR/.$first_port.remark" ]] ||
+               systemctl is-enabled --quiet "snell@$first_port" 2>/dev/null; then
+                snell_error "端口 $first_port 已有实例配置或开机启动记录。"
+                return 1
+            fi
+            snell_port_is_free "$first_port" || return 1
+            read_snell_remark '备注（可留空）： ' || return 2
+            first_remark=$REPLY
+        fi
+    fi
+
     local backup_dir="${tmp_dir}/backup"
-    mkdir -p "$backup_dir" || { warn "无法创建核心备份目录"; return 1; }
+    mkdir -p "$backup_dir" || { snell_error "无法创建核心备份目录"; return 1; }
     if [[ "$had_bin" == "true" ]] && ! cp -a "$SNELL_BIN" "${backup_dir}/snell-server"; then
-        warn "无法备份现有 Snell 核心"; return 1
+        snell_error "无法备份现有 Snell 核心"; return 1
     fi
     if [[ "$had_service" == "true" ]] && ! cp -a "$SERVICE_FILE" "${backup_dir}/snell@.service"; then
-        warn "无法备份现有 systemd 服务"; return 1
+        snell_error "无法备份现有 systemd 服务"; return 1
     fi
     if [[ "$had_version" == "true" ]] && ! cp -a "${SNELL_CONF_DIR}/.version" "${backup_dir}/version"; then
-        warn "无法备份现有版本记录"; return 1
+        snell_error "无法备份现有版本记录"; return 1
     fi
 
     # 所有待替换文件先在目标文件系统中准备好，停服后只执行原子重命名。
     local new_bin new_service new_version
     new_bin=$(mktemp "$(dirname "$SNELL_BIN")/.snell-server.new.XXXXXX") \
-        || { warn "无法创建核心临时文件"; return 1; }
+        || { snell_error "无法创建核心临时文件"; return 1; }
     new_service=$(mktemp "${SYSTEMD_DIR}/.snell@.service.XXXXXX") \
-        || { rm -f "$new_bin"; warn "无法创建服务临时文件"; return 1; }
+        || { rm -f "$new_bin"; snell_error "无法创建服务临时文件"; return 1; }
     _CLEANUP_FILES+=("$new_bin" "$new_service")
     if ! install -m 755 "$candidate" "$new_bin" \
         || ! install -m 644 "$expected_service" "$new_service"; then
         rm -f "$new_bin" "$new_service"
-        warn "准备 Snell 核心或 systemd 服务失败"
+        snell_error "准备 Snell 核心或 systemd 服务失败"
         return 1
     fi
 
@@ -748,21 +749,21 @@ install_core() {
     if ! secure_config_permissions; then
         rm -f "$new_bin" "$new_service"
         remove_new_user_on_abort "$had_user" "$had_conf_dir"
-        warn "配置目录或权限检查失败，现有核心和服务未改动。"
+        snell_error "配置目录或权限检查失败，现有核心和服务未改动。"
         return 1
     fi
     new_version=$(mktemp "${SNELL_CONF_DIR}/.version.new.XXXXXX") \
         || {
             rm -f "$new_bin" "$new_service"
             remove_new_user_on_abort "$had_user" "$had_conf_dir"
-            warn "无法创建版本临时文件"
+            snell_error "无法创建版本临时文件"
             return 1
         }
     _CLEANUP_FILES+=("$new_version")
     if ! printf '%s\n%s\n' "$SNELL_VERSION" "$binary_sha" > "$new_version" || ! chmod 644 "$new_version"; then
         rm -f "$new_bin" "$new_service" "$new_version"
         remove_new_user_on_abort "$had_user" "$had_conf_dir"
-        warn "准备版本文件失败"
+        snell_error "准备版本文件失败"
         return 1
     fi
 
@@ -771,7 +772,7 @@ install_core() {
     # 配置也在目标文件系统中准备，避免 /tmp 为独立挂载时 mv 退化为复制。
     local staged_conf_dir
     staged_conf_dir=$(mktemp -d "${SNELL_CONF_DIR}/.core-configs.XXXXXX") \
-        || { warn "无法创建配置暂存目录"; return 1; }
+        || { snell_error "无法创建配置暂存目录"; return 1; }
     _CLEANUP_FILES+=("$staged_conf_dir")
     shopt -s nullglob
     configs=("$SNELL_CONF_DIR"/*.conf)
@@ -791,8 +792,23 @@ install_core() {
         systemctl is-active --quiet "snell@${port}" 2>/dev/null && active_ports+=("$port")
     done
 
+    if [[ -n "$first_port" ]]; then
+        first_stage_config="$staged_conf_dir/.first.conf"
+        if [[ -n "$first_remark" ]]; then first_stage_remark="$staged_conf_dir/.first.remark"; fi
+        if ! write_snell_instance_config "$first_stage_config" "$first_port" "${SNELL_VERSION%%.*}" ||
+            { [[ -n "$first_stage_remark" ]] &&
+              ! (umask 077; printf '%s\n' "$first_remark" > "$first_stage_remark"); }; then
+            rm -rf -- "$staged_conf_dir"
+            rm -f -- "$new_version"
+            remove_new_user_on_abort "$had_user" "$had_conf_dir"
+            snell_error "准备首个实例配置失败。"
+            return 1
+        fi
+    fi
+
     trap 'interrupt_core_install 130' INT
     trap 'interrupt_core_install 143' TERM
+    trap 'interrupt_core_install 129' HUP
     if [[ ${#active_ports[@]} -gt 0 ]]; then
         warn "正在短暂停止 ${#active_ports[@]} 个运行实例以更新核心..."
         for port in "${active_ports[@]+"${active_ports[@]}"}"; do
@@ -808,6 +824,7 @@ install_core() {
                 fi
                 trap 'exit 130' INT
                 trap 'exit 143' TERM
+                trap - HUP
                 return 1
             fi
         done
@@ -823,6 +840,10 @@ install_core() {
     [[ "$install_failed" == "false" ]] && mv -f "$new_version" "${SNELL_CONF_DIR}/.version" || install_failed=true
     [[ "$install_failed" == "false" ]] && systemctl daemon-reload || install_failed=true
 
+    if [[ "$install_failed" == false && -n "$first_port" ]] && ! start_first_snell_instance; then
+        install_failed=true
+    fi
+
     if [[ "$install_failed" == "false" ]]; then
         for port in "${active_ports[@]+"${active_ports[@]}"}"; do
             if ! systemctl start "snell@${port}"; then install_failed=true; fi
@@ -836,10 +857,10 @@ install_core() {
     fi
 
     if [[ "$install_failed" == "true" ]]; then
-        warn "新核心或服务启动失败，正在恢复更新前状态..."
+        snell_error '核心安装或服务启动失败，正在恢复原状态。'
         journalctl -u 'snell@*' -n 20 --no-pager 2>/dev/null | sed 's/^/  /' >&2 || true
         rm -f "$new_bin" "$new_service" "$new_version" || true
-        trap '' INT TERM
+        trap '' INT TERM HUP
         if rollback_core_install "$backup_dir" "$had_bin" "$had_service" "$had_version" \
             "$had_user" "$had_conf_dir" "${active_ports[@]+"${active_ports[@]}"}"; then
             warn "更新失败，已恢复旧核心及原运行状态。"
@@ -849,86 +870,79 @@ install_core() {
         fi
         trap 'exit 130' INT
         trap 'exit 143' TERM
+        trap - HUP
         return 1
     fi
 
     trap 'exit 130' INT
     trap 'exit 143' TERM
-    info "Snell v${SNELL_VERSION} 安装/更新完成。请运行 snell list 获取对应客户端配置。"
+    trap - HUP
+    if [[ -n "$first_port" ]]; then
+        snell_success "Snell v${SNELL_VERSION} 已安装，实例 $first_port 已启动。"
+        show_single_config "$first_port" || warn "客户端配置展示失败，可从「查看与分享」获取。"
+    else
+        snell_success "Snell v${SNELL_VERSION} 已安装。请运行 snell list 查看客户端配置。"
+    fi
 }
 
-# 2. 添加新实例 (多实例逻辑)
-add_instance() {
-    CURRENT_ACTION="添加 Snell 实例"
-    if [[ ! -x "$SNELL_BIN" || ! -f "$SERVICE_FILE" ]]; then
-        warn "Snell 核心或 systemd 服务未安装，请先选择菜单 1。"
+start_first_snell_instance() {
+    local unit="snell@$first_port" main_pid sockets
+    snell_port_is_free "$first_port" || return 1
+    ln -T -- "$first_stage_config" "$SNELL_CONF_DIR/$first_port.conf" || return 1
+    if [[ -n "$first_stage_remark" ]]; then
+        ln -T -- "$first_stage_remark" "$SNELL_CONF_DIR/.$first_port.remark" || return 1
+    fi
+    first_start_attempted=true
+    systemctl enable "$unit" >/dev/null || return 1
+    systemctl start "$unit" || return 1
+    sleep 1
+    systemctl is-active --quiet "$unit" || return 1
+    main_pid=$(systemctl show -p MainPID --value "$unit") || return 1
+    [[ "$main_pid" =~ ^[1-9][0-9]*$ ]] || return 1
+    sockets=$(ss -H -ltnp "sport = :$first_port") || return 1
+    grep -Fq "pid=$main_pid," <<< "$sockets"
+}
+
+read_snell_port() {
+    local port
+    while read -rp '请输入实例端口（1–65535，0 取消）： ' port; do
+        port=$(strip_cr "$port")
+        if [[ "$port" =~ ^[0-9]{1,5}$ ]]; then
+            port=$((10#$port))
+            (( port != 0 )) || return 2
+            if (( port <= 65535 )); then printf '%s\n' "$port"; return 0; fi
+        fi
+        warn '端口号无效，请输入 1–65535。'
+    done
+    return 2
+}
+
+snell_port_is_free() {
+    local port=$1 occupied
+    if ! occupied=$(ss -H -ltnup "sport = :$port"); then
+        snell_error "无法检查端口 $port 是否被占用。"
         return 1
     fi
-    echo -e "${BLUE}>>> 添加新的 Snell 实例${PLAIN}"
+    if [[ -n "$occupied" ]]; then
+        warn "端口 $port 已被其他进程占用。"
+        printf '%s\n' "$occupied" | sed 's/^/  /'
+        return 1
+    fi
+}
 
-    # 端口输入与检查
-    local port conf existing=false occupied
-    while true; do
-        read -rp "请输入端口号 (1-65535，0 返回): " port || return
-        port=$(strip_cr "$port")
-        [[ "$port" != 0 ]] || return 2
-        [[ "$port" =~ ^[0-9]+$ ]] || { echo "输入无效"; continue; }
-        port=$((10#$port))
-        if [[ "$port" -lt 1 || "$port" -gt 65535 ]]; then echo "范围无效"; continue; fi
-        conf="${SNELL_CONF_DIR}/${port}.conf"
-
-        if [[ -f "$conf" ]]; then
-            warn "端口 $port 的配置文件已存在!"
-            local override
-            read_prompt -rp "是否覆盖? [y/N]: " override
-            override=$(strip_cr "$override")
-            if [[ "$override" =~ ^[yY]$ ]]; then
-                existing=true
-                break
-            fi
-        else
-            if ! occupied=$(ss -H -ltnup "sport = :${port}" 2>/dev/null); then
-                warn "无法检查端口 ${port} 是否被占用"
-                return 1
-            fi
-            if [[ -n "$occupied" ]]; then
-                warn "端口 ${port} 已被其他进程占用，未创建实例。"
-                printf '%s\n' "$occupied" | sed 's/^/  /'
-                return 1
-            fi
-            break
-        fi
-    done
-
-    ensure_snell_user || return 1
-    secure_config_permissions || { warn "无法确认配置目录权限"; return 1; }
-
-    # 生成 PSK
-    local psk
+write_snell_instance_config() {
+    local path=$1 port=$2 major=$3 psk
+    local protocol_settings="obfs = off" listen_address="::0:$port"
     psk=$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom 2>/dev/null | head -c 32 || true)
     if [[ ${#psk} -ne 32 ]]; then
-        warn "PSK 生成失败，请检查 /dev/urandom 是否可用。"
+        snell_error "PSK 生成失败，请检查 /dev/urandom 是否可用。"
         return 1
     fi
-
-    local tmp_conf backup_conf
-    tmp_conf=$(mktemp "${SNELL_CONF_DIR}/.${port}.conf.new.XXXXXX") \
-        || { warn "无法创建配置临时文件"; return 1; }
-    backup_conf=$(mktemp /tmp/snell_conf_backup.XXXXXX) \
-        || { warn "无法创建配置备份"; return 1; }
-    _CLEANUP_FILES+=("$tmp_conf" "$backup_conf")
-
-    if [[ "$existing" == "true" ]] && ! cp -a "$conf" "$backup_conf"; then
-        warn "无法备份端口 ${port} 的原配置"
-        return 1
-    fi
-
-    local protocol_settings="obfs = off" listen_address="::0:${port}"
-    if [[ "$(get_installed_major_ver)" == 6 ]]; then
+    if [[ "$major" == 6 ]]; then
         protocol_settings=$'mode = default\ndns-ip-preference = default'
-        listen_address="0.0.0.0:${port},[::]:${port}"
+        listen_address="0.0.0.0:$port,[::]:$port"
     fi
-    if ! cat > "$tmp_conf" <<EOF
+    if ! cat > "$path" <<EOF
 [snell-server]
 listen = ${listen_address}
 psk = ${psk}
@@ -938,11 +952,298 @@ ${protocol_settings}
 dns = 1.1.1.1, 8.8.8.8, 2001:4860:4860::8888
 EOF
     then
-        warn "生成端口 ${port} 配置失败"
         return 1
     fi
-    if ! chown root:snell "$tmp_conf" || ! chmod 640 "$tmp_conf"; then
-        warn "设置端口 ${port} 配置权限失败"
+    chown root:snell "$path" && chmod 640 "$path"
+}
+
+read_snell_remark() {
+    local LC_ALL=C.UTF-8
+    while read -rp "$1"; do
+        REPLY=${REPLY%$'\r'}
+        if [[ "$REPLY" != *[[:cntrl:]]* && ${#REPLY} -le 240 ]]; then return 0; fi
+        warn "备注最多 240 字符，请移除控制字符。"
+    done
+    return 1
+}
+
+snell_remark() {
+    local file="$SNELL_CONF_DIR/.$1.remark" note='' LC_ALL=C.UTF-8
+    if [[ -e "$file" || -L "$file" ]]; then
+        [[ -f "$file" && ! -L "$file" ]] && note=$(cat -- "$file") || return 1
+    fi
+    printf '%s\n' "${note//[[:cntrl:]]/ }"
+}
+
+stage_snell_remark() {
+    local stage
+    stage=$(mktemp "$SNELL_CONF_DIR/.remark.XXXXXX") || return 1
+    if ! printf '%s\n' "$1" > "$stage"; then rm -f -- "$stage"; return 1; fi
+    printf '%s\n' "$stage"
+}
+
+rewrite_snell_listen_port() {
+    # 只改唯一的 listen 项。支持旧单地址和 v6 多地址，每个地址须使用原端口。
+    awk -v old="$2" -v new="$3" '
+        /^[[:space:]]*listen[[:space:]]*=/ {
+            seen++
+            split_at = index($0, "=")
+            count = split(substr($0, split_at + 1), addresses, ",")
+            for (i = 1; i <= count; i++) {
+                if (addresses[i] !~ (":" old "[[:space:]]*$")) exit 1
+                sub(":" old "[[:space:]]*$", ":" new, addresses[i])
+            }
+            printf "%s", substr($0, 1, split_at)
+            for (i = 1; i <= count; i++) printf "%s%s", (i > 1 ? "," : ""), addresses[i]
+            printf "\n"
+            next
+        }
+        { print }
+        END { if (seen != 1 || count == 0) exit 1 }
+    ' "$1"
+}
+
+# 迁移时先验证新实例，再停旧实例。旧文件留在同文件系统的恢复目录直到提交。
+rollback_snell_move() {
+    local failed=false
+    if [[ "$new_start_attempted" == true ]] && ! systemctl stop "$new_unit"; then
+        failed=true
+    fi
+    if [[ "$new_enable_attempted" == true ]] && ! systemctl disable "${enable_args[@]}" "$new_unit"; then
+        failed=true
+    fi
+    if [[ "$failed" == false ]]; then
+        if [[ "$new_conf" -ef "$recovery/new.conf" ]]; then rm -f -- "$new_conf" || failed=true; fi
+        if [[ "$new_note" -ef "$recovery/new.remark" ]]; then rm -f -- "$new_note" || failed=true; fi
+    fi
+    if [[ -f "$recovery/old.conf" ]]; then
+        mv -fT -- "$recovery/old.conf" "$old_conf" || failed=true
+    fi
+    if [[ -f "$recovery/old.remark" ]]; then
+        mv -fT -- "$recovery/old.remark" "$old_note" || failed=true
+    fi
+    if [[ "$old_disable_attempted" == true ]] && ! systemctl enable "${enable_args[@]}" "$old_unit"; then
+        failed=true
+    fi
+    if [[ "$old_stop_attempted" == true ]] && ! systemctl start "$old_unit"; then
+        failed=true
+    fi
+    if [[ "$failed" == true ]]; then
+        snell_error "回滚未完成，请检查 $old_unit、$new_unit 和恢复目录 $recovery。"
+        return 1
+    fi
+    rm -rf -- "$recovery" || return 1
+    snell_success '原实例配置和服务状态已恢复。'
+}
+
+interrupt_snell_move() {
+    trap '' INT TERM HUP
+    rollback_snell_move || true
+    exit "$1"
+}
+
+apply_snell_move() {
+    # 标记在外部命令之前设置，以覆盖命令部分成功后返回失败的情况。
+    ln -T -- "$recovery/new.conf" "$new_conf" || return 1
+    if [[ -f "$recovery/new.remark" ]]; then
+        ln -T -- "$recovery/new.remark" "$new_note" || return 1
+    fi
+    if [[ "$old_active" == active ]]; then
+        new_start_attempted=true
+        systemctl start "$new_unit" || return 1
+        sleep 1
+        systemctl is-active --quiet "$new_unit" || return 1
+        local sockets
+        sockets=$(ss -H -ltn "sport = :$new_port") && [[ -n "$sockets" ]] || return 1
+    fi
+    if [[ "$old_enabled" == enabled* ]]; then
+        new_enable_attempted=true
+        systemctl enable "${enable_args[@]}" "$new_unit" || return 1
+    fi
+    if [[ "$old_active" == active ]]; then
+        old_stop_attempted=true
+        systemctl stop "$old_unit" || return 1
+    fi
+    if [[ "$old_enabled" == enabled* ]]; then
+        old_disable_attempted=true
+        systemctl disable "${enable_args[@]}" "$old_unit" || return 1
+    fi
+    if [[ -f "$old_note" ]]; then
+        mv -fT -- "$old_note" "$recovery/old.remark" || return 1
+    fi
+    mv -fT -- "$old_conf" "$recovery/old.conf" || return 1
+}
+
+move_snell_instance() {
+    local old_port=$1 new_port=$2 remark=$3
+    local old_conf="$SNELL_CONF_DIR/$old_port.conf" new_conf="$SNELL_CONF_DIR/$new_port.conf"
+    local old_note="$SNELL_CONF_DIR/.$old_port.remark" new_note="$SNELL_CONF_DIR/.$new_port.remark"
+    local old_unit="snell@$old_port.service" new_unit="snell@$new_port.service"
+    local old_def new_def old_active new_active old_enabled new_enabled recovery occupied
+    local new_start_attempted=false new_enable_attempted=false old_stop_attempted=false old_disable_attempted=false
+    local -a enable_args=()
+    [[ ! -e "$new_conf" && ! -L "$new_conf" && ! -e "$new_note" && ! -L "$new_note" ]] || {
+        snell_error "新端口已有实例配置或备注。"; return 1;
+    }
+    old_def=$(systemctl show -p FragmentPath -p DropInPaths "$old_unit") &&
+        new_def=$(systemctl show -p FragmentPath -p DropInPaths "$new_unit") || return 1
+    if [[ "$old_def" != "$new_def" ]] || ! grep -Fxq "FragmentPath=$SERVICE_FILE" <<< "$old_def"; then
+        snell_error "两端口使用了不同的 systemd 实例定义，请手动迁移。"
+        return 1
+    fi
+    old_active=$(systemctl show -p ActiveState --value "$old_unit") &&
+        new_active=$(systemctl show -p ActiveState --value "$new_unit") &&
+        old_enabled=$(systemctl show -p UnitFileState --value "$old_unit") &&
+        new_enabled=$(systemctl show -p UnitFileState --value "$new_unit") || return 1
+    if [[ ! "$old_active" =~ ^(active|inactive|failed)$ || "$new_active" != inactive ||
+        ! "$old_enabled" =~ ^(enabled|enabled-runtime|disabled|static|indirect)$ ||
+        ! "$new_enabled" =~ ^(disabled|static|indirect)$ ]]; then
+        snell_error "无法安全继承当前服务状态，暂未迁移。"
+        return 1
+    fi
+    [[ "$old_enabled" != enabled-runtime ]] || enable_args=(--runtime)
+    if ! occupied=$(ss -H -ltnu "sport = :$new_port"); then
+        snell_error "无法检查新端口占用。"
+        return 1
+    fi
+    if [[ -n "$occupied" ]]; then
+        snell_error "新端口 $new_port 已被占用。"
+        return 1
+    fi
+    recovery=$(mktemp -d "$SNELL_CONF_DIR/.port-move.XXXXXX") || return 1
+    if ! rewrite_snell_listen_port "$old_conf" "$old_port" "$new_port" > "$recovery/new.conf" ||
+        ! chown --reference="$old_conf" "$recovery/new.conf" ||
+        ! chmod --reference="$old_conf" "$recovery/new.conf" ||
+        { [[ -n "$remark" ]] && ! (umask 077; printf '%s\n' "$remark" > "$recovery/new.remark"); }; then
+        rm -rf -- "$recovery"
+        snell_error "无法生成新配置。listen 中的地址必须使用同一原端口。"
+        return 1
+    fi
+
+    trap 'interrupt_snell_move 130' INT
+    trap 'interrupt_snell_move 143' TERM
+    trap 'interrupt_snell_move 129' HUP
+    local rc=0
+    if ! apply_snell_move; then
+        trap '' INT TERM HUP
+        rollback_snell_move || true
+        rc=1
+    fi
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap - HUP
+    (( rc == 0 )) || return "$rc"
+    rm -rf -- "$recovery" || warn "迁移成功，恢复目录清理失败：$recovery"
+    snell_success "端口已改为 $new_port，请更新客户端配置。"
+}
+
+edit_snell_instance() {
+    local port=$1 expected=$2 note="$SNELL_CONF_DIR/.$1.remark"
+    local current_remark remark new_port occupied stage
+    validate_instance_selection "$port" "$expected" || return 1
+    current_remark=$(snell_remark "$port") || { snell_error "无法读取当前备注。"; return 1; }
+    printf '当前端口：%s\n当前备注：%s\n' "$port" "${current_remark:-未填写}"
+    while read -rp "新端口（回车保留 $port，0 取消）： " new_port; do
+        new_port=$(strip_cr "$new_port")
+        new_port=${new_port:-$port}
+        if [[ "$new_port" =~ ^[0-9]{1,5}$ ]]; then
+            new_port=$((10#$new_port))
+            (( new_port != 0 )) || return 2
+            if (( new_port <= 65535 )); then break; fi
+        fi
+        warn '端口号无效，请输入 1–65535。'
+    done
+    [[ "$new_port" =~ ^[0-9]{1,5}$ ]] && (( new_port >= 1 && new_port <= 65535 )) || return 2
+    if [[ "$new_port" != "$port" ]]; then
+        occupied=$(ss -H -ltnu "sport = :$new_port") || { snell_error "无法检查端口占用。"; return 1; }
+        if [[ -n "$occupied" || -e "$SNELL_CONF_DIR/$new_port.conf" || -L "$SNELL_CONF_DIR/$new_port.conf" ]]; then
+            snell_error "新端口 $new_port 已被占用。"
+            return 1
+        fi
+    fi
+    read_snell_remark '新备注（回车保留，输入 - 清空）： ' || return 2
+    case "$REPLY" in
+        '') remark=$current_remark ;;
+        -) remark='' ;;
+        *) remark=$REPLY ;;
+    esac
+    if [[ "$new_port" == "$port" && "$remark" == "$current_remark" ]]; then
+        printf '没有修改。\n'
+        return 0
+    fi
+    if [[ "$new_port" != "$port" ]]; then printf '端口  %s → %s\n' "$port" "$new_port"; fi
+    if [[ "$remark" != "$current_remark" ]]; then
+        printf '备注  %s → %s\n' "${current_remark:-未填写}" "${remark:-未填写}"
+    fi
+    snell_confirm '保存修改？' || { printf '已取消。\n'; return 2; }
+    validate_instance_selection "$port" "$expected" || return 1
+    if [[ "$new_port" != "$port" ]]; then
+        move_snell_instance "$port" "$new_port" "$remark"
+    else
+        if [[ -n "$remark" ]]; then
+            stage=$(stage_snell_remark "$remark") || return 1
+            _CLEANUP_FILES+=("$stage")
+            mv -fT -- "$stage" "$note" || return 1
+        else
+            rm -f -- "$note" || return 1
+        fi
+        snell_success '备注已保存。'
+    fi
+}
+
+# 2. 添加新实例 (多实例逻辑)
+add_instance() {
+    CURRENT_ACTION="添加 Snell 实例"
+    if [[ ! -x "$SNELL_BIN" || ! -f "$SERVICE_FILE" ]]; then
+        snell_error "Snell 核心或 systemd 服务未安装，请先在「组件维护」安装。"
+        return 1
+    fi
+    snell_heading '添加实例'
+
+    # 端口输入与检查
+    local port conf existing=false
+    while true; do
+        port=$(read_snell_port) || return $?
+        conf="${SNELL_CONF_DIR}/${port}.conf"
+
+        if [[ -f "$conf" ]]; then
+            warn "端口 $port 的配置文件已存在!"
+            if snell_confirm '覆盖原实例？'; then
+                existing=true
+                break
+            fi
+        else
+            snell_port_is_free "$port" || return 1
+            break
+        fi
+    done
+
+    ensure_snell_user || return 1
+    secure_config_permissions || { snell_error "无法确认配置目录权限"; return 1; }
+
+    local tmp_conf backup_conf remark='' tmp_remark=''
+    tmp_conf=$(mktemp "${SNELL_CONF_DIR}/.${port}.conf.new.XXXXXX") \
+        || { snell_error "无法创建配置临时文件"; return 1; }
+    backup_conf=$(mktemp /tmp/snell_conf_backup.XXXXXX) \
+        || { snell_error "无法创建配置备份"; return 1; }
+    _CLEANUP_FILES+=("$tmp_conf" "$backup_conf")
+
+    if [[ ${1:-} == menu ]]; then
+        read_snell_remark '备注（可留空）： ' || return 2
+        remark=$REPLY
+    fi
+    if [[ -n "$remark" ]]; then
+        tmp_remark=$(stage_snell_remark "$remark") || return 1
+        _CLEANUP_FILES+=("$tmp_remark")
+    fi
+
+    if [[ "$existing" == "true" ]] && ! cp -a "$conf" "$backup_conf"; then
+        snell_error "无法备份端口 ${port} 的原配置"
+        return 1
+    fi
+
+    if ! write_snell_instance_config "$tmp_conf" "$port" "$(get_installed_major_ver)"; then
+        snell_error "生成端口 ${port} 配置失败。"
         return 1
     fi
 
@@ -951,7 +1252,7 @@ EOF
     systemctl is-enabled --quiet "snell@${port}" 2>/dev/null && was_enabled=true
 
     if ! mv -f "$tmp_conf" "$conf"; then
-        warn "替换端口 ${port} 配置失败"
+        snell_error "替换端口 ${port} 配置失败"
         return 1
     fi
 
@@ -962,8 +1263,13 @@ EOF
     [[ "$start_failed" == "false" ]] \
         && systemctl is-active --quiet "snell@${port}" || start_failed=true
 
+    if [[ "$start_failed" == false && -n "$tmp_remark" ]] &&
+        ! mv -fT -- "$tmp_remark" "$SNELL_CONF_DIR/.$port.remark"; then
+        warn "保存实例备注失败。"
+        start_failed=true
+    fi
     if [[ "$start_failed" == "true" ]]; then
-        warn "实例 ${port} 启动失败，正在恢复原状态..."
+        snell_error "实例 ${port} 启动失败，正在恢复原状态。"
         systemctl stop "snell@${port}" >/dev/null 2>&1 || true
         if [[ "$existing" == "true" ]]; then
             cp -a "$backup_conf" "$conf" || warn "原配置恢复失败"
@@ -982,75 +1288,32 @@ EOF
         return 1
     fi
 
-    info "实例 (端口: $port) 启动成功!"
+    snell_success "实例 $port 已启动。"
     [[ "$existing" == "true" ]] && warn "PSK 已更换，请同步更新客户端配置。"
     show_single_config "$port" || warn "实例已运行，但客户端配置展示失败。"
-    if open_port "$port"; then
-        if [[ -n "$FIREWALL_BACKEND" ]]; then
-            info "已通过 ${FIREWALL_BACKEND} 放行 TCP/UDP ${port}。"
-        fi
-    else
-        warn "实例已运行，但 TCP/UDP ${port} 防火墙规则添加失败，请手动放行。"
-        return 1
-    fi
 }
 
 # 3. 删除实例
 del_instance() {
     CURRENT_ACTION="删除 Snell 实例"
-    local configs=()
-    shopt -s nullglob
-    configs=("$SNELL_CONF_DIR"/*.conf)
-    shopt -u nullglob
-    if [[ ${#configs[@]} -eq 0 ]]; then
-        warn "没有找到任何运行的实例。"
-        return 0
+    local target_port=${1:-} expected=${2:-} choice
+    if [[ -z "$target_port" ]]; then
+        load_snell_instances || return 1
+        list_snell_instances || return 1
+        choice=$(select_snell_instance) || return 0
+        target_port=${SNELL_PORTS[choice - 1]}
+        expected=${SNELL_SNAPSHOTS[choice - 1]}
     fi
+    validate_instance_selection "$target_port" "$expected" || return 1
 
-    echo -e " ${BLUE}>>> 删除 Snell 实例${PLAIN}"
-    echo -e " ─────────────────────────────────────"
-
-    local i=1
-    local ports=()
-    for conf in "${configs[@]+"${configs[@]}"}"; do
-        [[ -f "$conf" && ! -L "$conf" ]] || continue
-        local p
-        p=$(basename "$conf" .conf)
-        [[ "$p" =~ ^[0-9]+$ ]] || continue
-        ports+=("$p")
-        local status
-        status=$(get_instance_status "$p")
-        printf "  [%d]  端口: %-8s  状态: %b\n" $i "$p" "$status"
-        i=$((i+1))
-    done
-    if [[ ${#ports[@]} -eq 0 ]]; then
-        warn "没有找到有效的实例配置。"
-        return 0
-    fi
-    echo -e " ─────────────────────────────────────"
-
-    read_prompt -rp "请选择要删除的序号 (输入 0 取消): " choice
-    choice=$(strip_cr "$choice")
-    [[ "$choice" == "0" ]] && return
-    [[ "$choice" =~ ^[0-9]+$ ]] || { warn "输入无效"; return; }
-    choice=$((10#$choice))
-
-    local idx=$((choice - 1))
-    if [[ $idx -lt 0 || $idx -ge ${#ports[@]} ]]; then
-        warn "序号超出范围"
-        return
-    fi
-    local target_port="${ports[$idx]}"
-
-    read_prompt -rp "确认删除端口 $target_port 的实例? [y/N]: " confirm
-    confirm=$(strip_cr "$confirm")
-    if [[ "$confirm" =~ ^[yY]$ ]]; then
+    if snell_confirm "删除端口 $target_port 上的实例？"; then
+        validate_instance_selection "$target_port" "$expected" || return 1
         local was_active=false was_enabled=false
         systemctl is-active --quiet "snell@${target_port}" 2>/dev/null && was_active=true
         systemctl is-enabled --quiet "snell@${target_port}" 2>/dev/null && was_enabled=true
 
         if [[ "$was_active" == "true" ]] && ! systemctl stop "snell@${target_port}"; then
-            warn "实例 ${target_port} 停止失败，配置未删除。"
+            snell_error "实例 ${target_port} 停止失败，配置未删除。"
             return 1
         fi
         if [[ "$was_enabled" == "true" ]] \
@@ -1062,20 +1325,8 @@ del_instance() {
             fi
             return 1
         fi
-        if ! close_port "$target_port"; then
-            warn "TCP/UDP ${target_port} 防火墙规则清理失败，配置未删除。"
-            open_port "$target_port" || warn "防火墙规则恢复失败，请立即检查。"
-            if [[ "$was_enabled" == "true" ]]; then
-                systemctl enable "snell@${target_port}" >/dev/null 2>&1 || warn "原开机启动状态恢复失败"
-            fi
-            if [[ "$was_active" == "true" ]]; then
-                systemctl start "snell@${target_port}" >/dev/null 2>&1 || warn "原运行状态恢复失败"
-            fi
-            return 1
-        fi
         if ! rm -f "${SNELL_CONF_DIR}/${target_port}.conf"; then
             warn "实例 ${target_port} 配置删除失败，正在恢复服务状态。"
-            open_port "$target_port" || warn "防火墙规则恢复失败，请立即检查。"
             if [[ "$was_enabled" == "true" ]]; then
                 systemctl enable "snell@${target_port}" >/dev/null 2>&1 || warn "原开机启动状态恢复失败"
             fi
@@ -1084,7 +1335,11 @@ del_instance() {
             fi
             return 1
         fi
-        info "实例 $target_port 已删除。"
+        if ! rm -f -- "$SNELL_CONF_DIR/.$target_port.remark"; then
+            snell_error "实例已删除，备注清理失败。"
+            return 1
+        fi
+        snell_success "实例 $target_port 已删除。"
     else
         echo "已取消。"
     fi
@@ -1105,6 +1360,10 @@ validate_ipv4() {
 
 get_public_ipv4() {
     local endpoint ip
+    if [[ ${VT_SNELL_OFFLINE:-false} == true ]]; then
+        printf '%s\n' YOUR_IP
+        return
+    fi
     for endpoint in https://api.ipify.org https://ip.sb; do
         ip=$(curl -fsS4 --connect-timeout 3 --max-time 5 "$endpoint" 2>/dev/null || true)
         ip=$(printf '%s' "$ip" | tr -d '\r\n[:space:]')
@@ -1151,13 +1410,13 @@ format_client_config() {
     fi
 
     if [[ "$display" == details ]]; then
-        printf '地址: %s\n端口: %s\nPSK : %s\n' "$ip" "$port" "$key"
+        printf '地址：%s\n端口：%s\nPSK：%s\n' "$ip" "$port" "$key"
         if [[ "$snell_ver" == 6 ]]; then
-            printf 'Mode: %s\n' "${mode:-default}"
+            printf 'Mode：%s\n' "${mode:-default}"
         else
-            printf 'Obfs: %s\n' "${obfs:-off}"
+            printf 'Obfs：%s\n' "${obfs:-off}"
         fi
-        printf '\n完整配置:\n'
+        printf '\n客户端配置\n'
     fi
     printf 'snell-%s = snell, %s, %s, psk=%s, version=%s, tfo=true, reuse=true%s\n' \
         "$port" "$ip" "$port" "$key" "$snell_ver" "$extra"
@@ -1177,8 +1436,7 @@ show_all_configs() {
     local ip
     ip=$(get_public_ipv4)
 
-    echo -e " ${BLUE}>>> Snell 节点配置清单${PLAIN}"
-    echo -e " ════════════════════════════════════════════════════════════════"
+    snell_heading '客户端配置'
     for conf in "${configs[@]+"${configs[@]}"}"; do
         [[ -f "$conf" && ! -L "$conf" ]] || continue
         local p
@@ -1187,28 +1445,30 @@ show_all_configs() {
         local status
         status=$(get_instance_status "$p")
 
-        echo -e " ${GREEN}▶ 端口: $p${PLAIN}  状态: $status"
+        printf '端口：%s  状态：%b\n' "$p" "$status"
         if format_client_config "$p" "$ip" details; then
             echo
         fi
-        echo -e " ────────────────────────────────────────────────────────────────"
+        snell_rule
     done
     [[ "$ip" == "YOUR_IP" ]] && warn "未能获取公网 IPv4，请自行确认服务器地址。"
     return 0
 }
 
 show_single_config() {
-    local port=$1
+    local port=$1 expected=${2:-}
     local conf="${SNELL_CONF_DIR}/${port}.conf"
-    local ip
+    local ip remark
+    [[ -f "$conf" && ! -L "$conf" ]] || return 1
     ip=$(get_public_ipv4)
+    if [[ -n "$expected" ]]; then validate_instance_selection "$port" "$expected" || return 1; fi
+    remark=$(snell_remark "$port") || remark='备注无法读取'
 
-    echo -e " ────────────────────────────────────────────────────────────────"
-    echo -e " ${GREEN}▶ 端口 ${port} 客户端配置:${PLAIN}"
+    snell_heading "端口 $port 客户端配置"
+    printf '备注：%s\n' "${remark:-未填写}"
     format_client_config "$port" "$ip" details || return 1
-    echo -e " ────────────────────────────────────────────────────────────────"
     if [[ "$ip" == "YOUR_IP" ]]; then
-        warn "未能获取公网 IPv4，请自行确认服务器地址。"
+        warn "请用服务器可访问的地址替换 YOUR_IP。"
     fi
     return 0
 }
@@ -1216,23 +1476,26 @@ show_single_config() {
 # 更新管理脚本
 update_script() {
     CURRENT_ACTION="更新 Snell 管理脚本"
+    if [[ ${VT_SNELL_OFFLINE:-false} == true ]]; then
+        snell_error "管理脚本在线更新需要 GitHub，请上传新版 snell.sh。"
+        return 1
+    fi
     echo
-    echo -e " ${BLUE}>>> 更新管理脚本${PLAIN}"
-    echo -e " 当前版本: v${SCRIPT_VERSION}"
-    echo -e " 远程地址: ${DIM}${SCRIPT_URL}${PLAIN}"
+    snell_heading '更新管理脚本'
+    printf '当前版本：v%s\n远程地址：%s\n' "$SCRIPT_VERSION" "$SCRIPT_URL"
     echo
 
     local tmp_script
     tmp_script=$(mktemp "${SCRIPT_PATH}.update.XXXXXX") \
-        || { warn "无法创建更新临时文件"; return 1; }
+        || { snell_error "无法创建更新临时文件"; return 1; }
     _CLEANUP_FILES+=("$tmp_script")
 
     if ! curl -fL --progress-bar -o "$tmp_script" --connect-timeout 8 --max-time 30 "$(fresh_script_url)"; then
-        warn "下载失败，请检查网络；现有脚本未被覆盖。"
+        snell_error "下载失败，请检查网络；现有脚本未被覆盖。"
         return 1
     fi
     if ! validate_script_candidate "$tmp_script"; then
-        warn "远程脚本格式或 Bash 语法校验失败，现有脚本未被覆盖。"
+        snell_error "远程脚本格式或 Bash 语法校验失败，现有脚本未被覆盖。"
         return 1
     fi
 
@@ -1247,7 +1510,7 @@ update_script() {
         || { [[ "$installed_ver" =~ ^[0-9]+([.][0-9]+)*$ ]] \
             && version_is_older "$remote_ver" "$installed_ver"; }; then
         rm -f "$tmp_script"
-        warn "拒绝降级：远端 v${remote_ver} 低于当前或已安装版本。"
+        snell_error "拒绝降级：远端 v${remote_ver} 低于当前或已安装版本。"
         return 1
     fi
 
@@ -1258,33 +1521,33 @@ update_script() {
     elif [[ "$remote_ver" == "$SCRIPT_VERSION" ]]; then
         warn "检测到同版本内容修订，将继续更新。"
     else
-        echo -e " 发现新版本: ${GREEN}v${remote_ver}${PLAIN}"
+        info "发现新版本 v${remote_ver}。"
     fi
 
     if ! chmod 755 "$tmp_script" || ! mv -f "$tmp_script" "$SCRIPT_PATH"; then
-        warn "脚本替换失败，原快捷命令未完整更新。"
+        snell_error "脚本替换失败，原快捷命令未完整更新。"
         return 1
     fi
-    info "脚本已更新完成! 正在重新加载..."
+    snell_success '管理脚本已更新，正在重新加载。'
     echo
-    exec "$SCRIPT_PATH" || { warn "新脚本启动失败，请手动运行: ${SCRIPT_PATH}"; return 1; }
+    exec 9>&-
+    exec "$SCRIPT_PATH" || { snell_error "新脚本启动失败，请手动运行: ${SCRIPT_PATH}"; return 1; }
 }
 
 # 彻底卸载
 uninstall_all() {
     CURRENT_ACTION="卸载 Snell"
     if [[ -L "$SNELL_CONF_DIR" || ( -e "$SNELL_CONF_DIR" && ! -d "$SNELL_CONF_DIR" ) ]]; then
-        warn "拒绝卸载：Snell 配置路径不是普通目录，请先人工检查 ${SNELL_CONF_DIR}。"
+        snell_error "拒绝卸载：Snell 配置路径不是普通目录，请先人工检查 ${SNELL_CONF_DIR}。"
         return 1
     fi
-    echo
-    echo -e " ${RED}════════════════════════════════════════${PLAIN}"
-    echo -e " ${RED}  警告: 即将卸载 Snell 核心及所有实例!${PLAIN}"
-    echo -e " ${RED}════════════════════════════════════════${PLAIN}"
-    echo
-    read_prompt -rp " 确认执行? (输入 yes 确认): " confirm
-    confirm=$(strip_cr "$confirm")
-    [[ ! "$confirm" =~ ^([yY][eE][sS])$ ]] && { echo " 已取消。"; return; }
+    local confirm
+    snell_heading '卸载 Snell'
+    warn '将删除核心和全部实例配置。'
+    if ! read -rp '请输入 yes 确认卸载： ' confirm || [[ $(strip_cr "$confirm") != [yY][eE][sS] ]]; then
+        printf '已取消。\n'
+        return 0
+    fi
     
     local configs=() ports=() active_ports=() enabled_ports=() conf port
     shopt -s nullglob
@@ -1330,7 +1593,7 @@ uninstall_all() {
             for port in "${active_ports[@]+"${active_ports[@]}"}"; do
                 systemctl start "snell@${port}" >/dev/null 2>&1 || restore_failed=true
             done
-            [[ "$restore_failed" == "true" ]] && warn "部分实例运行状态恢复失败，请立即检查。"
+            [[ "$restore_failed" == "true" ]] && snell_error "部分实例运行状态恢复失败，请立即检查。"
             return 1
         fi
     done
@@ -1344,32 +1607,10 @@ uninstall_all() {
             for port in "${active_ports[@]+"${active_ports[@]}"}"; do
                 systemctl start "snell@${port}" >/dev/null 2>&1 || restore_failed=true
             done
-            [[ "$restore_failed" == "true" ]] && warn "部分实例原状态恢复失败，请立即检查。"
+            [[ "$restore_failed" == "true" ]] && snell_error "部分实例原状态恢复失败，请立即检查。"
             return 1
         fi
     done
-
-    local firewall_failed=false
-    for port in "${ports[@]+"${ports[@]}"}"; do
-        if ! close_port "$port"; then
-            warn "TCP/UDP ${port} 防火墙规则清理失败，已取消卸载。"
-            firewall_failed=true
-        fi
-    done
-    if [[ "$firewall_failed" == "true" ]]; then
-        local restore_failed=false
-        for port in "${ports[@]+"${ports[@]}"}"; do
-            open_port "$port" || restore_failed=true
-        done
-        for port in "${enabled_ports[@]+"${enabled_ports[@]}"}"; do
-            systemctl enable "snell@${port}" >/dev/null 2>&1 || restore_failed=true
-        done
-        for port in "${active_ports[@]+"${active_ports[@]}"}"; do
-            systemctl start "snell@${port}" >/dev/null 2>&1 || restore_failed=true
-        done
-        [[ "$restore_failed" == "true" ]] && warn "部分防火墙或服务状态恢复失败，请立即检查。"
-        return 1
-    fi
 
     local remove_user=false failed=false
     [[ -f "$USER_MARKER" && ! -L "$USER_MARKER" ]] && remove_user=true
@@ -1409,126 +1650,243 @@ uninstall_all() {
     fi
 
     if [[ "$failed" == "true" ]]; then
-        warn "Snell 卸载未完全完成，请根据上方信息检查残留。"
+        snell_error "Snell 卸载未完全完成，请根据上方信息检查残留。"
         return 1
     fi
 
-    info "Snell 核心、实例、服务和快捷命令已卸载。"
+    snell_success 'Snell 已卸载。'
     exit 0
+}
+
+configure_snell_colors() {
+    local colors
+    if [[ -t 0 && -t 1 && -z ${NO_COLOR+x} && -n ${TERM:-} && $TERM != dumb && $TERM != *-mono ]]; then
+        if command -v tput >/dev/null && colors=$(tput colors 2>/dev/null) && [[ "$colors" =~ ^-?[0-9]+$ ]]; then
+            (( colors < 8 )) || return 0
+        else
+            case ${TERM:-} in
+                *-mono) ;;
+                *color*|xterm*|screen*|tmux*|linux|rxvt*|alacritty*|foot*|kitty|wezterm) return 0 ;;
+            esac
+        fi
+    fi
+    RED='' GREEN='' YELLOW='' BLUE='' TITLE='' PLAIN=''
+}
+
+snell_columns() {
+    local size
+    if [[ -t 0 ]] && size=$(stty size 2>/dev/null) &&
+        [[ "$size" =~ ^[0-9]+[[:space:]]+([1-9][0-9]{0,4})$ ]]; then
+        printf '%s\n' "${BASH_REMATCH[1]}"
+    else
+        printf '80\n'
+    fi
+}
+
+short_snell_remark() {
+    local text=$1 limit=$2 width low=0 high mid
+    local -x LC_ALL=C.UTF-8
+    (( limit > 1 )) || return 0
+    width=$(printf '%s' "$text" | wc -L) || return 1
+    if (( width <= limit )); then
+        printf '%s' "$text"
+        return
+    fi
+    high=${#text}
+    while (( low < high )); do
+        mid=$(((low + high + 1) / 2))
+        width=$(printf '%s' "${text:0:mid}" | wc -L) || return 1
+        if (( width < limit )); then low=$mid; else high=$((mid - 1)); fi
+    done
+    printf '%s…' "${text:0:low}"
+}
+
+load_snell_instances() {
+    SNELL_PORTS=()
+    SNELL_SNAPSHOTS=()
+    local conf port snapshot
+    for conf in "$SNELL_CONF_DIR"/*.conf; do
+        [[ -f "$conf" && ! -L "$conf" ]] || continue
+        port=${conf##*/}; port=${port%.conf}
+        [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )) || continue
+        snapshot=$(sha256sum -- "$conf") || return 1
+        SNELL_PORTS+=("$port")
+        SNELL_SNAPSHOTS+=("$snapshot")
+    done
+}
+
+validate_instance_selection() {
+    local port=$1 expected=$2 conf="$SNELL_CONF_DIR/$1.conf" snapshot
+    if [[ "$port" =~ ^[1-9][0-9]{0,4}$ && -f "$conf" && ! -L "$conf" ]] &&
+        snapshot=$(sha256sum -- "$conf") && [[ "$snapshot" == "$expected" ]]; then
+        return 0
+    fi
+    snell_error "实例已发生变化，请返回列表重新选择。"
+    return 1
+}
+
+list_snell_instances() {
+    local columns i port status remark
+    if (( ${#SNELL_PORTS[@]} == 0 )); then
+        printf '%b暂无实例。%b\n' "$YELLOW" "$PLAIN"
+        return
+    fi
+    columns=$(snell_columns)
+    if (( columns >= 42 )); then printf 'ID    端口   状态    备注\n'; fi
+    for i in "${!SNELL_PORTS[@]}"; do
+        port=${SNELL_PORTS[i]}
+        status=$(get_instance_status "$port") || return 1
+        remark=$(snell_remark "$port") || remark='备注无法读取'
+        if (( columns >= 42 )); then
+            printf '#%-4s %-6s %b  %s\n' "$((i + 1))" "$port" "$status" "$(short_snell_remark "${remark:--}" "$((columns - 22))")"
+        else
+            printf '#%s  %s  %b\n' "$((i + 1))" "$port" "$status"
+            if [[ -n "$remark" ]]; then printf '  %s\n' "$(short_snell_remark "$remark" "$((columns - 3))")"; fi
+        fi
+    done
+}
+
+select_snell_instance() {
+    local choice
+    (( ${#SNELL_PORTS[@]} > 0 )) || return 1
+    while read -rp '输入实例序号（0 返回）： ' choice; do
+        choice=$(strip_cr "$choice")
+        if [[ "$choice" =~ ^[0-9]{1,9}$ ]]; then
+            choice=$((10#$choice))
+            (( choice > 0 )) || return 1
+            if (( choice <= ${#SNELL_PORTS[@]} )); then printf '%s\n' "$choice"; return; fi
+        fi
+        warn "实例序号无效。" >&2
+    done
+    return 1
+}
+
+snell_heading() {
+    printf '\n%b%s%b\n' "$TITLE" "$1" "$PLAIN"
+}
+
+snell_option() {
+    printf '  %b%2s.%b %b%s%b\n' "$BLUE" "$1" "$PLAIN" "${3:-}" "$2" "$PLAIN"
+}
+
+snell_rule() {
+    printf '%b%s%b\n' "$BLUE" '--------------------------------' "$PLAIN"
+}
+
+pause_snell_menu() {
+    printf '\n'
+    read -rp '按回车返回… ' || return 0
+}
+
+read_snell_choice() {
+    read -rp '请选择编号： ' REPLY || return 1
+    REPLY=$(strip_cr "$REPLY")
 }
 
 show_service_status() {
     CURRENT_ACTION="查看 Snell 服务状态与日志"
-    echo -e " ${BLUE}>>> Snell 服务状态${PLAIN}"
-    echo -e " ────────────────────────────────────────────────────────────────"
-
-    local configs=() conf port found=false
-    shopt -s nullglob
-    configs=("$SNELL_CONF_DIR"/*.conf)
-    shopt -u nullglob
-    for conf in "${configs[@]+"${configs[@]}"}"; do
-        [[ -f "$conf" && ! -L "$conf" ]] || continue
-        port=$(basename "$conf" .conf)
-        [[ "$port" =~ ^[0-9]+$ ]] || continue
-        found=true
-        printf '  %-8s %b\n' "$port" "$(get_instance_status "$port")"
-    done
-    if [[ "$found" == "false" ]]; then
-        echo -e " ${DIM}暂无实例。${PLAIN}"
-    fi
-
-    echo -e " ────────────────────────────────────────────────────────────────"
-    echo -e " ${DIM}最近日志:${PLAIN}"
-    if ! journalctl -u 'snell@*' -n 20 --no-pager 2>/dev/null | sed 's/^/  /'; then
-        warn "无法读取 Snell 服务日志。"
+    load_snell_instances || return 1
+    snell_heading '状态与日志'
+    list_snell_instances || return 1
+    snell_heading '最近日志'
+    if ! journalctl -u 'snell@*' -n 20 --no-pager 2>/dev/null |
+        LC_ALL=C sed -E $'s/\033\\[[0-?]*[ -/]*[@-~]//g; s/^/  /'; then
+        snell_error '无法读取 Snell 服务日志。'
+        return 1
     fi
 }
 
-# ==================== 菜单 ====================
-menu() {
-    CURRENT_ACTION="读取 Snell 管理菜单"
-    clear || true
-    echo -e "========================================================================"
-    echo -e "  Snell 多实例管理 · v${SCRIPT_VERSION}"
-    echo -e "========================================================================"
-
-    # ---- 状态面板 ----
-    local core_status="${RED}未安装${PLAIN}"
-    if [[ -x "$SNELL_BIN" ]]; then
-        local full_ver
-        full_ver=$(get_installed_full_ver)
-        if [[ -n "$full_ver" ]]; then
-            core_status="${GREEN}v${full_ver}${PLAIN}"
-        else
-            core_status="${GREEN}已安装${PLAIN} ${DIM}(版本未知)${PLAIN}"
-        fi
-    fi
-    echo -e " 核心: ${core_status}    更新来源: 官方最新下载版本    架构: $(uname -m)"
-    echo -e "------------------------------------------------------------------------"
-
-    # ---- 实例列表 ----
-    local configs=()
-    shopt -s nullglob
-    configs=("$SNELL_CONF_DIR"/*.conf)
-    shopt -u nullglob
-    if [[ ${#configs[@]} -gt 0 ]]; then
-        printf " %-6s %-10s %-12s %-8s %-8s %-s\n" "序号" "端口" "状态" "IPv6" "混淆" "PSK"
-        echo -e " ------------------------------------------------------------------------"
-
-        local i=1
-        local conf
-        for conf in "${configs[@]+"${configs[@]}"}"; do
-            [[ -f "$conf" && ! -L "$conf" ]] || continue
-            local p
-            p=$(basename "$conf" .conf)
-            [[ "$p" =~ ^[0-9]+$ ]] || continue
-            local status
-            status=$(get_instance_status "$p")
-            local key
-            key=$(read_config_value "$conf" psk)
-            local obfs
-            obfs=$(read_config_value "$conf" obfs)
-            local ipv6
-            ipv6=$(read_config_value "$conf" ipv6)
-            local psk_short="${key:0:8}..."
-
-            printf " [%d]    %-10s %b  %-8s %-8s %-s\n" \
-                $i "$p" "$status" "${ipv6:-true}" "${obfs:-off}" "$psk_short"
-            i=$((i+1))
+manage_snell_instances() {
+    local id port expected
+    while true; do
+        load_snell_instances || return 1
+        snell_heading '管理实例'
+        list_snell_instances || return 1
+        if (( ${#SNELL_PORTS[@]} == 0 )); then pause_snell_menu; return 0; fi
+        id=$(select_snell_instance) || return 0
+        port=${SNELL_PORTS[id - 1]}
+        expected=${SNELL_SNAPSHOTS[id - 1]}
+        while true; do
+            snell_heading "管理实例 #$id · $port"
+            snell_option 1 '编辑端口和备注'
+            snell_option 2 '删除实例' "$RED"
+            snell_option 0 '返回实例列表'
+            read_snell_choice || return 0
+            case "$REPLY" in
+                1) run_menu_action '编辑实例' with_snell_lock edit_snell_instance "$port" "$expected"; pause_snell_menu; break ;;
+                2) run_menu_action '删除实例' with_snell_lock del_instance "$port" "$expected"; pause_snell_menu; break ;;
+                0) break ;;
+                *) warn '无效选项，请按菜单输入编号。' ;;
+            esac
         done
-    else
-        echo -e " ${DIM}暂无实例，请先安装核心并添加实例。${PLAIN}"
-    fi
+    done
+}
 
-    echo -e "========================================================================"
-    echo
-    if [[ -x "$SNELL_BIN" ]]; then
-        echo -e " 1. 检查或更新 Snell"
-    else
-        echo -e " 1. ${GREEN}安装 Snell${PLAIN}"
-    fi
-    echo -e " 2. ${GREEN}添加实例 (新端口)${PLAIN}"
-    echo -e " 3. 服务状态与日志"
-    echo -e " 4. 查看客户端配置"
-    echo -e " 5. 删除实例"
-    echo -e " 6. 更新 Snell 脚本"
-    echo -e " 7. ${RED}卸载全部${PLAIN}"
-    echo -e " 0. 退出"
-    echo -e "========================================================================"
-    read_prompt -rp " 请输入选项: " choice
-    choice=$(strip_cr "$choice")
-    
-    case $choice in
-        1) run_menu_action "安装或更新 Snell" install_core; read_prompt -rp " 按回车返回..." ;;
-        2) if run_menu_action "添加 Snell 实例" add_instance; then read_prompt -rp " 按回车返回..."; fi ;;
-        3) run_menu_action "读取 Snell 状态" show_service_status; read_prompt -rp " 按回车返回..." ;;
-        4) run_menu_action "查看客户端配置" show_all_configs; read_prompt -rp " 按回车返回..." ;;
-        5) run_menu_action "删除 Snell 实例" del_instance; read_prompt -rp " 按回车返回..." ;;
-        6) run_menu_action "更新 Snell 脚本" update_script; read_prompt -rp " 按回车返回..." ;;
-        7) run_menu_action "卸载 Snell" uninstall_all; read_prompt -rp " 按回车返回..." ;;
-        0) exit 0 ;;
-        *) warn "无效选项，请输入 0-7。"; read_prompt -rp " 按回车返回..." ;;
-    esac
+share_snell_instance() {
+    local id
+    if (( ${#SNELL_PORTS[@]} == 0 )); then printf '暂无实例。\n'; pause_snell_menu; return 0; fi
+    id=$(select_snell_instance) || return 0
+    show_single_config "${SNELL_PORTS[id - 1]}" "${SNELL_SNAPSHOTS[id - 1]}"
+    local rc=$?
+    pause_snell_menu
+    return "$rc"
+}
+
+snell_maintenance_menu() {
+    while true; do
+        snell_heading '组件维护'
+        if [[ -x "$SNELL_BIN" ]]; then snell_option 1 '检查或更新核心'; else snell_option 1 '安装核心'; fi
+        if [[ ${VT_SNELL_OFFLINE:-false} == true ]]; then
+            snell_option 2 '更新管理脚本（需 GitHub）' "$YELLOW"
+        else
+            snell_option 2 '更新管理脚本'
+        fi
+        snell_option 3 '卸载 Snell' "$RED"
+        snell_option 0 '返回 Snell 管理'
+        read_snell_choice || return 0
+        case "$REPLY" in
+            1) run_menu_action '安装或更新核心' with_snell_lock install_core; pause_snell_menu ;;
+            2) run_menu_action '更新管理脚本' with_snell_lock update_script; pause_snell_menu ;;
+            3) run_menu_action '卸载 Snell' with_snell_lock uninstall_all; pause_snell_menu ;;
+            0) return 0 ;;
+            *) warn '无效选项，请按菜单输入编号。' ;;
+        esac
+    done
+}
+
+main_menu() {
+    local version
+    while true; do
+        CURRENT_ACTION="读取 Snell 管理菜单"
+        load_snell_instances || return 1
+        snell_heading 'Snell 管理'
+        version=$(get_installed_full_ver)
+        if [[ -n "$version" ]]; then version="v$version"
+        elif [[ -x "$SNELL_BIN" ]]; then version='版本未知'
+        else version='未安装'
+        fi
+        printf '核心 %s · %s 个实例\n' "$version" "${#SNELL_PORTS[@]}"
+        snell_rule
+        list_snell_instances || return 1
+        snell_rule
+        snell_option 1 '添加实例'
+        snell_option 2 '管理实例'
+        snell_option 3 '查看与分享'
+        snell_option 4 '状态与日志'
+        snell_option 5 '组件维护'
+        printf '\n'
+        if [[ ${VT_SNELL_FROM_TOOLBOX:-} == 1 ]]; then snell_option 0 '返回代理服务'; else snell_option 0 '退出'; fi
+        read_snell_choice || return 0
+        case "$REPLY" in
+            1) run_menu_action '添加实例' with_snell_lock add_instance menu; pause_snell_menu ;;
+            2) run_menu_action '管理实例' manage_snell_instances ;;
+            3) run_menu_action '查看与分享' share_snell_instance ;;
+            4) run_menu_action '查看状态与日志' show_service_status; pause_snell_menu ;;
+            5) snell_maintenance_menu ;;
+            0) return 0 ;;
+            *) warn '无效选项，请按菜单输入编号。' ;;
+        esac
+    done
 }
 
 show_help() {
@@ -1537,7 +1895,8 @@ show_help() {
     echo
     echo " 用法:"
     echo "   snell                交互菜单"
-    echo "   snell install        检查或更新 Snell 核心"
+    echo "   snell --offline      本地模式，从官方 ZIP 安装或更新核心"
+    echo "   snell install        首次安装并启动实例，或更新 Snell 核心"
     echo "   snell add            添加实例"
     echo "   snell list           查看客户端配置"
     echo "   snell status         查看服务状态与日志"
@@ -1547,38 +1906,49 @@ show_help() {
     echo
 }
 
-# ==================== 入口 ====================
-if [[ "${1:-}" =~ ^(-h|--help|help)$ ]]; then
-    show_help
-    exit 0
-fi
+snell_main() {
+    if [[ "${1:-}" =~ ^(-h|--help|help)$ ]]; then
+        show_help
+        return
+    fi
+    if [[ "${1:-}" == --offline ]]; then
+        VT_SNELL_OFFLINE=true
+        shift
+    fi
 
-check_root
-check_platform
-check_deps
-sync_script
+    configure_snell_colors
+    check_root
+    check_platform
+    check_deps
+    sync_script
 
-if [[ $# -gt 0 ]]; then
-    case "$1" in
-        install)   install_core || exit $? ;;
-        add)       add_instance || { rc=$?; [[ "$rc" == 2 ]] || exit "$rc"; } ;;
-        list|ls)   show_all_configs || exit $? ;;
-        status)    show_service_status || exit $? ;;
-        delete|del|rm) del_instance || exit $? ;;
-        update)    update_script || exit $? ;;
-        uninstall) uninstall_all || exit $? ;;
-        *)         warn "未知命令: $1（使用 snell help 查看帮助）"; exit 1 ;;
-    esac
-else
+    local rc=0
+    if (( $# > 0 )); then
+        case "$1" in
+            install) with_snell_lock install_core || rc=$? ;;
+            add) with_snell_lock add_instance || rc=$? ;;
+            list|ls) show_all_configs || rc=$? ;;
+            status) show_service_status || rc=$? ;;
+            delete|del|rm) with_snell_lock del_instance || rc=$? ;;
+            update) with_snell_lock update_script || rc=$? ;;
+            uninstall) with_snell_lock uninstall_all || rc=$? ;;
+            *) snell_error "未知命令: $1（使用 snell help 查看帮助）"; return 1 ;;
+        esac
+        [[ "$rc" != 2 ]] || return 0
+        return "$rc"
+    fi
+
     if [[ ! -x "$SNELL_BIN" ]]; then
-        info "未检测到 Snell 核心，正在自动安装..."
-        install_core || exit $?
+        info '正在安装 Snell 核心…'
+        with_snell_lock install_core || rc=$?
+        [[ "$rc" != 2 ]] || return 0
+        (( rc == 0 )) || return "$rc"
         if [[ ! -x "$SNELL_BIN" ]]; then
-            warn "Snell 核心尚未安装，本次进入已停止；请重新运行 snell 完成安装。"
-            exit 1
+            snell_error "Snell 核心尚未安装，请重新进入完成安装。"
+            return 1
         fi
     fi
-    while true; do
-        menu
-    done
-fi
+    main_menu
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then snell_main "$@"; fi

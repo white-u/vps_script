@@ -9,9 +9,10 @@ RED='\033[31m'
 GREEN='\033[32m'
 YELLOW='\033[33m'
 BLUE='\033[36m'
+TITLE='\033[1;36m'
 PLAIN='\033[0m'
 
-SCRIPT_VERSION="1.0.0"
+SCRIPT_VERSION="1.1.0"
 SHORTCUT_NAME="sb"
 INSTALL_PATH="/usr/local/bin/${SHORTCUT_NAME}"
 
@@ -28,6 +29,7 @@ WORK_DIR="/var/lib/sing-box"
 
 # ✅ store metadata (pbk etc.) OUTSIDE sing-box config to avoid schema/strict parsing issues
 META_FILE="${SB_CONF_DIR}/nodes_meta.json"
+SB_LOCK_FILE="/run/sing-box-manager.lock"
 
 # Optional sing-box target version (without v prefix), e.g. "1.14.0"; config checks still apply.
 PINNED_SB_VERSION=""
@@ -57,7 +59,7 @@ cleanup() {
 
 interrupt_sb() {
   trap '' INT TERM HUP
-  echo "sing-box 操作已中断。" >&2
+  sb_warn "sing-box 操作已中断。"
   if [[ "$_SB_TX_ACTIVE" == true ]]; then
     rollback_sb_transaction || true
   fi
@@ -73,7 +75,21 @@ set_sb_signal_traps() {
 trap cleanup EXIT
 set_sb_signal_traps
 
-strip_cr() { echo "${1//$'\r'/}"; }
+strip_cr() { printf '%s\n' "${1//$'\r'/}"; }
+
+sb_diagnostic() {
+  local color=$1 label=$2
+  shift 2
+  [[ -t 2 ]] || color=''
+  printf '%b%s%b%s\n' "$color" "$label" "${color:+$PLAIN}" "$*" >&2
+}
+sb_error() { sb_diagnostic "$RED" '错误：' "$@"; }
+sb_warn() { sb_diagnostic "$YELLOW" '警告：' "$@"; }
+sb_success() { printf '%b完成：%b%s\n' "$GREEN" "$PLAIN" "$*"; }
+sb_confirm() {
+  local answer
+  read -rp "$1 [y/N] " answer && [[ $(strip_cr "$answer") == [yY] ]]
+}
 
 fresh_script_url() {
   printf '%s?t=%s-%s' "$SCRIPT_URL" "$(date +%s)" "$$"
@@ -110,18 +126,25 @@ run_menu_action() {
   local rc=0
   "$@" || rc=$?
   if [[ $rc -ne 0 ]]; then
-    echo -e "${RED}❌ ${label}未完成（退出码 ${rc}）。请查看上方提示；状态与日志可在菜单 8 查看。${PLAIN}" >&2
+    sb_error "${label}未完成（退出码 ${rc}）。"
   fi
   return 0
 }
 
 pause_to_menu() {
   echo
-  read -rp "按回车返回主菜单..." || return 0
+  read -rp '按回车返回… ' || return 0
+}
+
+with_sb_lock() {
+  {
+    flock -n 9 || { sb_error "无法取得 sing-box 管理锁，请稍后重试。"; return 1; }
+    "$@"
+  } 9>> "$SB_LOCK_FILE"
 }
 
 check_root() {
-  [[ $EUID -ne 0 ]] && { echo -e "${RED}错误: 必须使用 root 权限运行。${PLAIN}"; exit 1; }
+  [[ $EUID -ne 0 ]] && { sb_error "此操作需要 root 权限。"; exit 1; }
 }
 
 detect_pkg_mgr() {
@@ -133,9 +156,9 @@ detect_pkg_mgr() {
 }
 
 check_deps() {
-  local pm
+  local pm d
   pm=$(detect_pkg_mgr)
-  local deps=("curl" "tar" "jq" "openssl" "qrencode" "ss")
+  local deps=("curl" "tar" "jq" "openssl" "qrencode" "ss" "flock")
   if [[ "$pm" == "apk" ]]; then
     deps+=("bash" "rc-service" "rc-update" "pgrep")
   fi
@@ -144,41 +167,43 @@ check_deps() {
     command -v "$d" >/dev/null 2>&1 || missing+=("$d")
   done
 
+  [[ -s /etc/ssl/certs/ca-certificates.crt || -s /etc/pki/tls/certs/ca-bundle.crt ]] || missing+=(ca-certificates)
   if [[ ${#missing[@]} -eq 0 ]]; then return; fi
 
-  echo -e "${YELLOW}缺少依赖: ${missing[*]}，正在安装...${PLAIN}"
+  printf '正在安装缺少的依赖：%s\n' "${missing[*]}"
   case "$pm" in
     apt)
       if ! apt-get update -y; then
-        echo -e "${YELLOW}警告: 部分 APT 软件源刷新失败；将使用现有索引继续安装依赖。请检查上方报错的软件源。${PLAIN}" >&2
+        sb_warn "部分 APT 软件源刷新失败；将使用现有索引继续安装依赖。请检查上方报错的软件源。"
       fi
-      apt-get install -y curl tar jq openssl qrencode iproute2 || true
+      apt-get install -y curl ca-certificates tar jq openssl qrencode iproute2 util-linux || true
       ;;
     yum)
-      yum install -y curl tar jq openssl qrencode iproute
+      yum install -y curl ca-certificates tar jq openssl qrencode iproute util-linux
       ;;
     dnf)
-      dnf install -y curl tar jq openssl qrencode iproute
+      dnf install -y curl ca-certificates tar jq openssl qrencode iproute util-linux
       ;;
     apk)
-      apk add --no-cache bash curl tar jq openssl iproute2 openrc || true
+      apk add --no-cache bash curl ca-certificates tar jq openssl iproute2 openrc procps flock || true
       if ! apk add --no-cache libqrencode-tools; then
-        echo -e "${YELLOW}警告: qrencode 安装失败，节点仍可使用，但不显示二维码。请确认 Alpine community 仓库已启用。${PLAIN}" >&2
+        sb_warn "qrencode 安装失败，节点仍可使用，但不显示二维码。请确认 Alpine community 仓库已启用。"
       fi
       ;;
     *)
-      echo -e "${RED}无法识别包管理器，请手动安装: curl tar jq openssl qrencode iproute2${PLAIN}"
+      sb_error "无法识别包管理器，请手动安装所缺依赖。"
       ;;
   esac
 
-  local hard=("curl" "tar" "jq" "openssl" "ss")
+  local hard=("curl" "tar" "jq" "openssl" "ss" "flock")
   if [[ "$pm" == "apk" ]]; then
     hard+=("bash" "rc-service" "rc-update" "pgrep")
   fi
   local failed=()
   for d in "${hard[@]}"; do command -v "$d" >/dev/null 2>&1 || failed+=("$d"); done
+  [[ -s /etc/ssl/certs/ca-certificates.crt || -s /etc/pki/tls/certs/ca-bundle.crt ]] || failed+=(ca-certificates)
   if [[ ${#failed[@]} -gt 0 ]]; then
-    echo -e "${RED}依赖安装失败: ${failed[*]}，请手动安装后重试。${PLAIN}"
+    sb_error "依赖安装失败: ${failed[*]}，请手动安装后重试。"
     exit 1
   fi
 }
@@ -197,7 +222,7 @@ require_service_manager() {
   local manager
   manager=$(detect_service_manager)
   if [[ "$manager" == "unknown" ]]; then
-    echo -e "${RED}未检测到可用的 systemd 或 OpenRC，无法管理 sing-box 服务。${PLAIN}" >&2
+    sb_error "未检测到可用的 systemd 或 OpenRC，无法管理 sing-box 服务。"
     return 1
   fi
 }
@@ -217,13 +242,15 @@ service_is_active() {
   esac
 }
 
-service_restart() {
+service_restart() (
+  # OpenRC supervision must not inherit the manager lock.
+  exec 9>&-
   case "$(detect_service_manager)" in
     systemd) systemctl restart sing-box ;;
     openrc)  rc-service sing-box restart ;;
     *) return 1 ;;
   esac
-}
+)
 
 service_stop() {
   case "$(detect_service_manager)" in
@@ -279,7 +306,7 @@ map_arch_sb() {
   case $(uname -m) in
     x86_64) echo "amd64" ;;
     aarch64|armv8*) echo "arm64" ;;
-    *) echo -e "${RED}不支持的架构: $(uname -m)${PLAIN}"; exit 1 ;;
+    *) sb_error "不支持的架构: $(uname -m)"; exit 1 ;;
   esac
 }
 
@@ -294,65 +321,12 @@ get_release_asset_name() {
   echo "sing-box-${version}-linux-${arch}${libc_suffix}.tar.gz"
 }
 
-open_port() {
-  local port=$1
-  local mode=${2:-both}
-  local protocols=(tcp udp)
-  [[ "$mode" == "tcp" ]] && protocols=(tcp)
-  local proto rc=0
-
-  if command -v ufw >/dev/null 2>&1; then
-    for proto in "${protocols[@]}"; do
-      ufw allow "${port}/${proto}" >/dev/null 2>&1 || rc=1
-    done
-  elif command -v firewall-cmd >/dev/null 2>&1; then
-    for proto in "${protocols[@]}"; do
-      firewall-cmd --permanent --add-port="${port}/${proto}" >/dev/null 2>&1 || rc=1
-    done
-    firewall-cmd --reload >/dev/null 2>&1 || rc=1
-  elif command -v iptables >/dev/null 2>&1; then
-    for proto in "${protocols[@]}"; do
-      iptables -I INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || rc=1
-    done
-    if command -v iptables-save >/dev/null 2>&1; then
-      mkdir -p /etc/iptables 2>/dev/null || true
-      iptables-save > /etc/iptables/rules.v4 2>/dev/null || rc=1
-    fi
-  fi
-  return "$rc"
-}
-
-close_port() {
-    local port=$1 mode=${2:-both} proto rc=0 query_rc
-    local protocols=(tcp udp)
-    [[ "$mode" != tcp ]] || protocols=(tcp)
-    if command -v ufw >/dev/null 2>&1; then
-        for proto in "${protocols[@]}"; do
-            ufw --force delete allow "${port}/${proto}" >/dev/null 2>&1 || rc=1
-        done
-    elif command -v firewall-cmd >/dev/null 2>&1; then
-        for proto in "${protocols[@]}"; do
-            firewall-cmd --permanent --remove-port="${port}/${proto}" >/dev/null 2>&1 || rc=1
-        done
-        firewall-cmd --reload >/dev/null 2>&1 || rc=1
-    elif command -v iptables >/dev/null 2>&1; then
-        for proto in "${protocols[@]}"; do
-            if iptables -C INPUT -p "$proto" --dport "$port" -j ACCEPT >/dev/null 2>&1; then
-                iptables -D INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || rc=1
-            else
-                query_rc=$?
-                [[ "$query_rc" -eq 1 ]] || rc=1
-            fi
-        done
-        if command -v iptables-save >/dev/null 2>&1; then
-            iptables-save > /etc/iptables/rules.v4 2>/dev/null || rc=1
-        fi
-    fi
-    return "$rc"
-}
-
 network_mode_for_type() {
-  [[ "$1" == "vless" ]] && echo "tcp" || echo "both"
+  case "$1:${2:-}" in
+    vless:*|shadowsocks:tcp) echo tcp ;;
+    shadowsocks:udp) echo udp ;;
+    *) echo both ;;
+  esac
 }
 
 get_sb_ver_from_bin() {
@@ -456,7 +430,7 @@ EOF
 write_systemd_service() {
   local tmp_service
   tmp_service=$(mktemp "${SYSTEMD_FILE}.new.XXXXXX") || {
-    echo -e "${RED}无法创建 systemd 服务临时文件。${PLAIN}" >&2
+    sb_error "无法创建 systemd 服务临时文件。"
     return 1
   }
   _CLEANUP_FILES+=("$tmp_service")
@@ -484,7 +458,7 @@ EOF
   chmod 644 "$tmp_service" || return 1
   mv -f "$tmp_service" "$SYSTEMD_FILE" || return 1
   if ! systemctl daemon-reload; then
-    echo -e "${RED}systemd 配置重载失败。${PLAIN}" >&2
+    sb_error "systemd 配置重载失败。"
     return 1
   fi
   # 已启用的服务保留原目标链接，避免更新单元后额外创建自启入口。
@@ -492,7 +466,7 @@ EOF
     return 0
   fi
   if ! systemctl enable sing-box >/dev/null 2>&1; then
-    echo -e "${RED}sing-box 开机启动设置失败。${PLAIN}" >&2
+    sb_error "sing-box 开机启动设置失败。"
     return 1
   fi
 }
@@ -500,7 +474,7 @@ EOF
 write_openrc_service() {
   local tmp_service
   tmp_service=$(mktemp "${OPENRC_FILE}.new.XXXXXX") || {
-    echo -e "${RED}无法创建 OpenRC 服务临时文件。${PLAIN}" >&2
+    sb_error "无法创建 OpenRC 服务临时文件。"
     return 1
   }
   _CLEANUP_FILES+=("$tmp_service")
@@ -536,7 +510,7 @@ EOF
   chmod 755 "$tmp_service" || return 1
   mv -f "$tmp_service" "$OPENRC_FILE" || return 1
   if ! rc-update add sing-box default >/dev/null 2>&1; then
-    echo -e "${RED}sing-box OpenRC 开机启动设置失败。${PLAIN}" >&2
+    sb_error "sing-box OpenRC 开机启动设置失败。"
     return 1
   fi
 }
@@ -546,7 +520,7 @@ write_service() {
     systemd) write_systemd_service ;;
     openrc)  write_openrc_service ;;
     *)
-      echo -e "${RED}未检测到可用的 systemd 或 OpenRC。${PLAIN}" >&2
+      sb_error "未检测到可用的 systemd 或 OpenRC。"
       return 1
       ;;
   esac
@@ -565,11 +539,15 @@ atomic_replace_file() {
 begin_sb_transaction() {
   local kind=$1 state path i
   _SB_TX_FILES=("$SB_CONF_FILE")
+  case "$kind" in
+    metadata) _SB_TX_FILES=("$META_FILE") ;;
+    node) _SB_TX_FILES+=("$META_FILE") ;;
+  esac
   _SB_TX_MANAGER=""
   _SB_TX_UNIT=""
   _SB_TX_BOOT=""
   _SB_TX_RUNNING=false
-  if [[ "$kind" != file ]]; then
+  if [[ "$kind" != file && "$kind" != metadata ]]; then
     _SB_TX_MANAGER=$(detect_service_manager)
     case "$_SB_TX_MANAGER" in
       systemd)
@@ -577,7 +555,7 @@ begin_sb_transaction() {
         case $'\n'"$state"$'\n' in
           *$'\nActiveState=active\n'*) _SB_TX_RUNNING=true ;;
           *$'\nActiveState=inactive\n'*|*$'\nActiveState=failed\n'*) ;;
-          *) echo "无法确认 sing-box 原运行状态，请在服务稳定后重试。" >&2; return 1 ;;
+          *) sb_error "无法确认 sing-box 原运行状态，请在服务稳定后重试。"; return 1 ;;
         esac
         if [[ "$kind" == core ]]; then
           _SB_TX_UNIT=$SYSTEMD_FILE
@@ -587,7 +565,7 @@ begin_sb_transaction() {
             _SB_TX_BOOT=$(systemctl is-enabled sing-box 2>/dev/null)
             case "$_SB_TX_BOOT" in
               enabled|enabled-runtime|disabled|static) ;;
-              *) echo "无法保留 sing-box 原开机启动状态，已停止安装。" >&2; return 1 ;;
+              *) sb_error "无法保留 sing-box 原开机启动状态，已停止安装。"; return 1 ;;
             esac
           fi
         fi ;;
@@ -601,7 +579,7 @@ begin_sb_transaction() {
             _SB_TX_BOOT=enabled
           fi
         fi ;;
-      *) echo "未检测到可用的服务管理器，无法保存原运行状态。" >&2; return 1 ;;
+      *) sb_error "未检测到可用的服务管理器，无法保存原运行状态。"; return 1 ;;
     esac
   fi
   if [[ "$kind" == core ]]; then
@@ -614,7 +592,7 @@ begin_sb_transaction() {
     printf '%s\t%s\n' "$i" "$path" >> "$_SB_TX_DIR/paths.tsv" || return 1
     if [[ -e "$path" || -L "$path" ]]; then
       if [[ -d "$path" ]] || ! cp -a -- "$path" "$_SB_TX_DIR/$i"; then
-        echo "无法备份 ${path}，原文件保持不变。" >&2
+        sb_error "无法备份 ${path}，原文件保持不变。"
         return 1
       fi
     fi
@@ -626,7 +604,7 @@ rollback_sb_transaction() {
   local i path saved stage failed=false
   echo "正在恢复 sing-box 原文件和服务状态..." >&2
   if [[ -n "$_SB_TX_MANAGER" ]] && ! service_stop; then
-    echo "无法停止 sing-box，已保留当前文件和 ${_SB_TX_DIR} 中的备份。请检查 $(service_log_hint)。" >&2
+    sb_error "无法停止 sing-box，备份位于 ${_SB_TX_DIR}。请检查 $(service_log_hint)。"
     return 1
   fi
   if [[ -n "$_SB_TX_UNIT" && ! "$_SB_TX_BOOT" =~ ^enabled(-runtime)?$ ]] \
@@ -656,7 +634,7 @@ rollback_sb_transaction() {
     restart_singbox_checked || failed=true
   fi
   if [[ "$failed" == true ]]; then
-    echo "sing-box 回滚未完成，备份已保留在 ${_SB_TX_DIR}。请检查 $(service_log_hint)。" >&2
+    sb_error "sing-box 回滚未完成，备份位于 ${_SB_TX_DIR}。请检查 $(service_log_hint)。"
     return 1
   fi
   _SB_TX_ACTIVE=false
@@ -685,69 +663,78 @@ run_sb_transaction() {
   return 1
 }
 
-show_service_logs() {
+read_service_logs() {
   if [[ "$(detect_service_manager)" == "openrc" ]]; then
     if [[ -s "$OPENRC_LOG_FILE" ]]; then
       tail -30 "$OPENRC_LOG_FILE"
     else
       rc-service sing-box status 2>&1 || true
-      echo -e "${YELLOW}尚无服务日志: $OPENRC_LOG_FILE${PLAIN}" >&2
+      sb_warn "尚无服务日志（$OPENRC_LOG_FILE）。"
     fi
   else
     journalctl -u sing-box --no-pager -n 30
   fi
 }
 
+show_service_logs() {
+  if [[ -z "$PLAIN" ]]; then
+    (
+      set -o pipefail
+      read_service_logs | LC_ALL=C sed -E $'s/\033\\[[0-?]*[ -/]*[@-~]//g'
+    )
+  else
+    read_service_logs
+  fi
+}
+
 show_status_and_logs() {
-  echo -e "${BLUE}>>> 状态、配置检查与最近日志${PLAIN}"
+  sb_heading '状态与日志'
   if [[ ! -x "$SB_BIN" ]]; then
-    echo -e "${YELLOW}尚未安装 sing-box，请先选择菜单 1 安装。${PLAIN}"
+    sb_warn '尚未安装 sing-box，请先在「组件维护」安装。'
     return 0
   fi
 
   local ver out rc=0
   ver=$(get_current_sb_ver)
-  echo "核心版本: ${ver}"
+  printf '核心版本：%s\n' "$ver"
   if service_is_active; then
-    echo -e "服务状态: ${GREEN}运行中${PLAIN}"
+    printf '服务状态：%b运行中%b\n' "$GREEN" "$PLAIN"
   else
-    echo -e "服务状态: ${YELLOW}已停止或启动异常${PLAIN}"
+    printf '服务状态：%b已停止或启动异常%b\n' "$YELLOW" "$PLAIN"
   fi
 
   echo
-  echo "--- 配置检查 ---"
+  sb_heading '配置检查'
   if [[ ! -s "$SB_CONF_FILE" ]]; then
-    echo -e "${RED}配置文件不存在或为空，无法检查。${PLAIN}" >&2
+    sb_error "配置文件不存在或为空，无法检查。"
     rc=1
   elif out=$("$SB_BIN" check -c "$SB_CONF_FILE" 2>&1); then
     [[ -z "$out" ]] || printf '%s\n' "$out"
-    echo -e "${GREEN}配置检查通过。${PLAIN}"
+    sb_success '配置检查通过。'
   else
-    echo -e "${RED}配置检查失败:${PLAIN}" >&2
+    sb_error "配置检查失败。"
     printf '%s\n' "$out" >&2
     rc=1
   fi
 
   echo
-  echo "--- 最近 30 行服务日志 ---"
+  sb_heading '最近日志'
   if ! show_service_logs; then
-    echo -e "${RED}服务日志读取失败，请检查上方报错。${PLAIN}" >&2
+    sb_error "服务日志读取失败，请检查上方报错。"
     rc=1
   fi
-  echo
-  echo "检查结束，未更新核心或重启服务。实际连通性仍需在客户端确认。"
   return "$rc"
 }
 
 restart_singbox_checked() {
   if ! service_restart; then
-    echo -e "${RED}sing-box 重启命令失败。${PLAIN}" >&2
+    sb_error "sing-box 重启命令失败。"
     show_service_logs
     return 1
   fi
   sleep 1
   if ! service_is_active; then
-    echo -e "${RED}sing-box 重启后未处于运行状态。${PLAIN}" >&2
+    sb_error "sing-box 重启后未处于运行状态。"
     show_service_logs
     return 1
   fi
@@ -786,19 +773,19 @@ migrate_config_if_needed() {
       .outbounds = [.outbounds[]? | select(.tag != "chain_proxy")] |
       .route.rules = [.route.rules[]? | select(.outbound? != "chain_proxy")]
     ' "$tmp" > "$stage" || ! mv "$stage" "$tmp"; then
-      echo -e "${RED}旧跨机出口配置清理失败，原配置未改动。${PLAIN}" >&2
+      sb_error "旧跨机出口配置清理失败，原配置未改动。"
       return 1
     fi
   fi
   ensure_private_reject_rule "$tmp" || return 1
   if [[ "$has_removed_exit" -eq 1 ]]; then
-    echo -e "${YELLOW}检测到已移除的跨机出口配置，正在清理中继、出口连接和关联路由...${PLAIN}"
+    printf '正在清理旧版跨机出口及关联路由…\n'
   else
-    echo -e "${YELLOW}检测到旧版安全路由，正在补充域名解析和私网保护...${PLAIN}"
+    printf '正在更新旧版安全路由…\n'
   fi
   if service_is_active; then
     if safe_save_config "$tmp"; then
-      [[ "$has_removed_exit" -eq 1 ]] && echo -e "${GREEN}旧跨机出口配置已清理，普通节点保持不变。${PLAIN}"
+      [[ "$has_removed_exit" -eq 1 ]] && sb_success '旧版跨机出口已清理。'
       return 0
     fi
     return 1
@@ -806,23 +793,24 @@ migrate_config_if_needed() {
 
   local out
   out=$("$SB_BIN" check -c "$tmp" 2>&1) || {
-    echo -e "${RED}配置迁移校验失败，原配置未改动:${PLAIN}" >&2
-    echo "$out" | tail -12
+    sb_error "配置迁移校验失败，原配置未改动。"
+    printf '%s\n' "$out" | tail -12 >&2
     return 1
   }
   run_sb_transaction file atomic_replace_file "$tmp" "$SB_CONF_FILE" 640 || return 1
   if [[ "$has_removed_exit" -eq 1 ]]; then
-    echo -e "${GREEN}旧跨机出口配置已在服务停止状态下清理，普通节点保持不变。${PLAIN}"
+    sb_success '已在服务停止状态下清理旧版跨机出口。'
   else
-    echo -e "${GREEN}安全路由已在服务停止状态下更新。${PLAIN}"
+    sb_success '已在服务停止状态下更新安全路由。'
   fi
 }
 
 safe_save_config() {
-  local tmp_json=$1
+  local tmp_json=$1 tmp_meta=${2:-} kind=config
+  [[ -z "$tmp_meta" ]] || kind=node
 
   if ! jq . "$tmp_json" >/dev/null 2>&1; then
-    echo -e "${RED}JSON 语法校验失败，未保存。${PLAIN}"
+    sb_error "JSON 语法校验失败，未保存。"
     return 1
   fi
 
@@ -830,14 +818,14 @@ safe_save_config() {
     local out
     out=$("$SB_BIN" check -c "$tmp_json" 2>&1)
     if [[ $? -ne 0 ]]; then
-      echo -e "${RED}sing-box 配置校验失败，未保存。错误信息:${PLAIN}"
-      echo "$out" | tail -12
+      sb_error "sing-box 配置校验失败，未保存。"
+      printf '%s\n' "$out" | tail -12 >&2
       return 1
     fi
   fi
 
-  if run_sb_transaction config apply_sb_config "$tmp_json"; then
-    echo -e "${GREEN}配置已应用，服务已重启。${PLAIN}"
+  if run_sb_transaction "$kind" apply_sb_config "$tmp_json" "$tmp_meta"; then
+    sb_success '配置已应用，服务已重启。'
     return 0
   fi
   return 1
@@ -845,17 +833,22 @@ safe_save_config() {
 
 apply_sb_config() {
   if ! atomic_replace_file "$1" "$SB_CONF_FILE" 640; then
-    echo -e "${RED}配置文件原子替换失败。${PLAIN}" >&2
+    sb_error "配置文件原子替换失败。"
+    return 1
+  fi
+  if [[ -n ${2:-} ]] && ! atomic_replace_file "$2" "$META_FILE" 600; then
+    sb_error "节点元数据保存失败。"
     return 1
   fi
   restart_singbox_checked
 }
 
 install_shortcut_cmd() {
+  [[ ${VT_SB_FROM_TOOLBOX:-} != 1 ]] || return 0
   if [[ "$(realpath "$0" 2>/dev/null)" == "$INSTALL_PATH" ]]; then return; fi
   local tmp_script remote_ver
   tmp_script=$(mktemp "${INSTALL_PATH}.install.XXXXXX") || {
-    echo -e "${RED}无法创建快捷命令安装临时文件。${PLAIN}" >&2
+    sb_error "无法创建快捷命令安装临时文件。"
     return 1
   }
   _CLEANUP_FILES+=("$tmp_script")
@@ -864,29 +857,29 @@ install_shortcut_cmd() {
     remote_ver=$(grep '^SCRIPT_VERSION=' "$tmp_script" | head -1 | cut -d'"' -f2)
     if ! version_is_older "$remote_ver" "$SCRIPT_VERSION"; then
       if ! chmod 755 "$tmp_script" || ! mv -f "$tmp_script" "$INSTALL_PATH"; then
-        echo -e "${RED}快捷命令安装失败，现有文件未被覆盖。${PLAIN}" >&2
+        sb_error "快捷命令安装失败，现有文件未被覆盖。"
         return 1
       fi
-      echo -e "${GREEN}快捷命令 '${SHORTCUT_NAME}' 已安装到 ${INSTALL_PATH}${PLAIN}"
+      sb_success "已安装快捷命令 $SHORTCUT_NAME（$INSTALL_PATH）。"
       return 0
     fi
-    echo -e "${YELLOW}远端脚本 v${remote_ver} 低于当前 v${SCRIPT_VERSION}，改用当前脚本安装。${PLAIN}"
+    sb_warn "远端脚本 v${remote_ver} 低于当前 v${SCRIPT_VERSION}，改用当前脚本安装。"
   fi
   if [[ -f "$0" ]] && validate_script_candidate "$0"; then
     if ! cp "$0" "$tmp_script" || ! chmod 755 "$tmp_script" \
         || ! mv -f "$tmp_script" "$INSTALL_PATH"; then
-      echo -e "${RED}快捷命令本地安装失败，现有文件未被覆盖。${PLAIN}" >&2
+      sb_error "快捷命令本地安装失败，现有文件未被覆盖。"
       return 1
     fi
-    echo -e "${YELLOW}快捷命令已从当前脚本安装。${PLAIN}"
+    sb_success '已从当前脚本安装快捷命令。'
   else
-    echo -e "${RED}快捷命令安装失败，现有文件未被覆盖。${PLAIN}" >&2
+    sb_error "快捷命令安装失败，现有文件未被覆盖。"
     return 1
   fi
 }
 
 install_singbox() {
-  echo -e "${BLUE}>>> 安装/更新 sing-box 核心...${PLAIN}"
+  sb_heading '安装或更新核心'
   init_meta_if_missing || return 1
   init_config_if_missing || return 1
 
@@ -898,17 +891,17 @@ install_singbox() {
 
   if [[ -n "$PINNED_SB_VERSION" ]]; then
     if ! [[ "$PINNED_SB_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-      echo -e "${RED}固定版本格式无效: ${PINNED_SB_VERSION}${PLAIN}" >&2
+      sb_error "固定版本格式无效（${PINNED_SB_VERSION}）。"
       return 1
     fi
     latest_ver="$PINNED_SB_VERSION"
     latest_tag="v${PINNED_SB_VERSION}"
-    echo -e "${YELLOW}使用固定版本: ${latest_tag}${PLAIN}"
+    printf '使用固定版本：%s\n' "$latest_tag"
   else
     latest_tag=$(get_latest_sb_tag) || true
     if [[ -z "$latest_tag" ]]; then
-      echo -e "${RED}无法获取 sing-box 最新版本（API/重定向都失败）。${PLAIN}"
-      echo -e "${YELLOW}你可以在脚本里设置 PINNED_SB_VERSION=\"x.y.z\" 后重试。${PLAIN}"
+      sb_error "无法获取 sing-box 最新版本（API/重定向都失败）。"
+      sb_warn '可设置 PINNED_SB_VERSION 指定版本后重试。'
       return 1
     fi
     latest_ver="${latest_tag#v}"
@@ -919,23 +912,23 @@ install_singbox() {
 
   if [[ -z "$PINNED_SB_VERSION" && "$curr_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] &&
      version_is_older "$latest_ver" "$curr_ver"; then
-    echo -e "${RED}拒绝核心降级：远端稳定版 ${latest_ver} 低于当前 ${curr_ver}。${PLAIN}" >&2
+    sb_error "拒绝核心降级：远端稳定版 ${latest_ver} 低于当前 ${curr_ver}。"
     return 1
   fi
 
   if [[ "$curr_ver" == "$latest_ver" ]]; then
-    echo -e "${GREEN}当前已是目标版本 (${curr_ver})，正在验证配置和服务。${PLAIN}"
+    printf '已是目标版本 v%s，正在验证配置和服务。\n' "$curr_ver"
     local current_check
     current_check=$("$SB_BIN" check -c "$SB_CONF_FILE" 2>&1) || {
-      echo -e "${RED}现有配置无法通过 sing-box ${curr_ver} 校验，未重启服务:${PLAIN}" >&2
-      echo "$current_check" | tail -20
+      sb_error "现有配置无法通过 sing-box ${curr_ver} 校验，已取消重启。"
+      printf '%s\n' "$current_check" | tail -20 >&2
       return 1
     }
     run_sb_transaction core apply_sb_core ""
     return $?
   fi
 
-  echo -e "${YELLOW}正在下载 sing-box ${latest_ver} (${arch})...${PLAIN}"
+  printf '正在下载 sing-box v%s（%s）…\n' "$latest_ver" "$arch"
   local asset_name
   asset_name=$(get_release_asset_name "$latest_ver" "$arch")
   local url="https://github.com/SagerNet/sing-box/releases/download/${latest_tag}/${asset_name}"
@@ -950,67 +943,67 @@ install_singbox() {
     if [[ "$asset_name" == *-musl.tar.gz ]]; then
       asset_name="sing-box-${latest_ver}-linux-${arch}.tar.gz"
       url="https://github.com/SagerNet/sing-box/releases/download/${latest_tag}/${asset_name}"
-      echo -e "${YELLOW}该版本没有独立 musl 文件，尝试旧版通用静态构建...${PLAIN}"
+      sb_warn '该版本缺少独立 musl 安装包，正在尝试通用静态构建。'
       if ! curl -fL --progress-bar --connect-timeout 15 --max-time 120 "${url}?t=$(date +%s)" -o "$tmp_tgz"; then
-        echo -e "${RED}下载失败：${url}${PLAIN}"
+        sb_error "下载失败：${url}"
         return 1
       fi
     else
-      echo -e "${RED}下载失败：${url}${PLAIN}"
+      sb_error "下载失败：${url}"
       return 1
     fi
   fi
 
-  echo -e "${GREEN}下载完成，正在校验安装包...${PLAIN}"
+  printf '正在校验安装包…\n'
   local expected_digest actual_digest
   expected_digest=$(get_release_asset_digest "$latest_tag" "$asset_name") || expected_digest=""
   if [[ -n "$expected_digest" ]]; then
     actual_digest=$(openssl dgst -sha256 "$tmp_tgz" 2>/dev/null | awk '{print $NF}')
     if [[ "$actual_digest" != "$expected_digest" ]]; then
-      echo -e "${RED}下载文件 SHA-256 校验失败，拒绝安装。${PLAIN}" >&2
+      sb_error "下载文件 SHA-256 校验失败，拒绝安装。"
       return 1
     fi
-    echo -e "${GREEN}发布文件 SHA-256 校验通过。${PLAIN}"
+    sb_success '发行包 SHA-256 校验通过。'
   else
-    echo -e "${YELLOW}警告: 无法取得 GitHub 发布文件摘要，将继续执行版本和配置校验。${PLAIN}" >&2
+    sb_warn "无法取得 GitHub 发布文件摘要，将继续执行版本和配置校验。"
   fi
 
   if ! tar -xzf "$tmp_tgz" -C "$tmp_dir"; then
-    echo -e "${RED}解压失败。${PLAIN}"
+    sb_error "解压失败。"
     return 1
   fi
 
   local extracted
   extracted=$(find "$tmp_dir" -type f -name "sing-box" | head -1)
   if [[ -z "$extracted" ]]; then
-    echo -e "${RED}未找到 sing-box 可执行文件。${PLAIN}"
+    sb_error "未找到 sing-box 可执行文件。"
     return 1
   fi
 
   chmod 755 "$extracted" || {
-    echo -e "${RED}无法设置候选核心的执行权限。${PLAIN}" >&2
+    sb_error "无法设置候选核心的执行权限。"
     return 1
   }
 
   local candidate_ver
   candidate_ver=$(get_sb_ver_from_bin "$extracted") || {
-    echo -e "${RED}无法读取候选核心版本，拒绝安装。${PLAIN}" >&2
+    sb_error "无法读取候选核心版本，拒绝安装。"
     return 1
   }
   if [[ "$candidate_ver" != "$latest_ver" ]]; then
-    echo -e "${RED}候选核心版本不匹配: 期望 ${latest_ver}，实际 ${candidate_ver}。${PLAIN}" >&2
+    sb_error "候选核心版本不匹配: 期望 ${latest_ver}，实际 ${candidate_ver}。"
     return 1
   fi
 
   local candidate_check
   candidate_check=$("$extracted" check -c "$SB_CONF_FILE" 2>&1) || {
-    echo -e "${RED}现有配置无法通过 sing-box ${candidate_ver} 校验，旧核心保持运行:${PLAIN}" >&2
-    echo "$candidate_check" | tail -20
+    sb_error "现有配置无法通过 sing-box ${candidate_ver} 校验，已取消替换核心。"
+    printf '%s\n' "$candidate_check" | tail -20 >&2
     return 1
   }
 
   if run_sb_transaction core apply_sb_core "$extracted"; then
-    echo -e "${GREEN}sing-box 已更新到 ${latest_ver} 并启动成功。${PLAIN}"
+    sb_success "sing-box v${latest_ver} 已启动。"
     return 0
   fi
   return 1
@@ -1018,7 +1011,7 @@ install_singbox() {
 
 apply_sb_core() {
   if [[ -n "$1" ]] && ! atomic_replace_file "$1" "$SB_BIN" 755; then
-    echo -e "${RED}核心文件原子替换失败。${PLAIN}" >&2
+    sb_error "核心文件原子替换失败。"
     return 1
   fi
   write_service && restart_singbox_checked && migrate_config_if_needed && install_shortcut_cmd
@@ -1033,28 +1026,30 @@ gen_uuid() {
 }
 
 get_random_port() {
-  local port
-  while true; do
-    port=$((RANDOM % 55000 + 10000))
-    if is_port_available "$port" >/dev/null; then echo "$port"; return; fi
+  local port attempt
+  for ((attempt=0; attempt<100; attempt++)); do
+    port=$(((RANDOM * 32768 + RANDOM) % 55000 + 10000))
+    if is_port_available "$port" >/dev/null 2>&1; then echo "$port"; return; fi
   done
+  sb_error '未找到可用的随机端口。'
+  return 1
 }
 
 is_port_available() {
-  local port=$1
+  local port=$1 sockets existing
   if ! [[ "$port" =~ ^[0-9]+$ ]] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
-    echo -e "${RED}端口号无效 (1-65535)。${PLAIN}"
+    sb_warn '端口号无效，请输入 1–65535。'
     return 1
   fi
-  if ss -tuln | grep -q ":$port "; then
-    echo -e "${RED}端口 $port 已被系统占用。${PLAIN}"
+  sockets=$(ss -H -tuln) || { sb_error '无法检查系统端口。'; return 1; }
+  if grep -Eq ":${port}[[:space:]]" <<< "$sockets"; then
+    sb_warn "端口 $port 已被系统占用。"
     return 1
   fi
   if [[ -f "$SB_CONF_FILE" ]]; then
-    local existing
-    existing=$(jq -r '.inbounds[]?.listen_port // empty' "$SB_CONF_FILE" 2>/dev/null)
+    existing=$(jq -r '.inbounds[]?.listen_port // empty' "$SB_CONF_FILE") || return 1
     if echo "$existing" | grep -q "^${port}$"; then
-      echo -e "${RED}端口 $port 已在 sing-box 配置中使用。${PLAIN}"
+      sb_warn "端口 $port 已在 sing-box 配置中使用。"
       return 1
     fi
   fi
@@ -1062,29 +1057,27 @@ is_port_available() {
 }
 
 prompt_node_port() {
-  local default_port=$1 label=$2 port
+  local default_port=$1 label=$2 current_port=${3:-} port
   while true; do
-    if ! read -rp "请输入端口 [${label}${default_port}，0 返回主菜单]: " port; then
-      echo "输入已结束，已取消添加节点，返回主菜单。" >&2
+    if ! read -rp "请输入节点端口（${label}${default_port}，0 取消）： " port; then
       return 2
     fi
     port=$(strip_cr "$port")
     [[ -n "$port" ]] || port=$default_port
     if [[ ! "$port" =~ ^[0-9]{1,5}$ ]]; then
-      echo -e "${RED}端口号无效 (1-65535)。${PLAIN}" >&2
-      echo "请重新输入端口，或输入 0 返回主菜单。" >&2
+      sb_warn '端口号无效，请输入 1–65535。'
+      echo "请重新输入端口，或输入 0 取消。" >&2
       continue
     fi
     port=$((10#$port))
     if [[ "$port" == "0" ]]; then
-      echo "已取消添加节点，返回主菜单。" >&2
       return 2
     fi
-    if is_port_available "$port" >&2; then
+    if [[ "$port" == "$current_port" ]] || is_port_available "$port" >&2; then
       echo "$port"
       return 0
     fi
-    echo "请重新输入端口，或输入 0 返回主菜单。" >&2
+    echo "请重新输入端口，或输入 0 取消。" >&2
   done
 }
 
@@ -1155,22 +1148,22 @@ pick_sni() {
   local sni idx target i default_idx=1 manual_target=""
   local manual=$(( ${#SNI_LIST[@]} + 1 ))
   while true; do
-    echo -e "${YELLOW}选择 Reality 目标（选定后验证）:${PLAIN}" >&2
+    sb_heading '选择 Reality 目标' >&2
     i=0
     for sni in "${SNI_LIST[@]}"; do
       i=$((i + 1))
-      printf ' %d. %s\n' "$i" "$sni" >&2
+      sb_option "$i" "$sni" >&2
     done
-    echo " ${manual}. 手动输入" >&2
-    echo " 0. 取消添加，返回主菜单" >&2
-    if ! read -rp "请选择 [${default_idx}]: " idx; then
+    sb_option "$manual" '手动输入' >&2
+    sb_option 0 '取消添加' >&2
+    if ! read -rp "请选择编号（默认 ${default_idx}）： " idx; then
       echo "输入已结束，已取消添加节点，返回主菜单。" >&2
       return 2
     fi
     idx=$(strip_cr "$idx")
     [[ -n "$idx" ]] || idx=$default_idx
     if [[ ! "$idx" =~ ^[0-9]+$ || ${#idx} -gt 2 ]]; then
-      echo -e "${RED}选项无效，请输入列表中的编号。${PLAIN}" >&2
+      sb_warn '无效选项，请按菜单输入编号。'
       continue
     fi
     idx=$((10#$idx))
@@ -1180,7 +1173,7 @@ pick_sni() {
     elif [[ "$idx" -ge 1 && "$idx" -le "${#SNI_LIST[@]}" ]]; then
       target="${SNI_LIST[$((idx-1))]}"
     elif [[ "$idx" -eq "$manual" ]]; then
-      if ! read -rp "请输入域名 [${manual_target:-如 www.apple.com}，0 返回目标选择]: " target; then
+      if ! read -rp "请输入域名（${manual_target:-如 www.apple.com}，0 返回）： " target; then
         echo "输入已结束，已取消添加节点，返回主菜单。" >&2
         return 2
       fi
@@ -1192,17 +1185,17 @@ pick_sni() {
       [[ -n "$target" ]] || target=$manual_target
       manual_target=$target
     else
-      echo -e "${RED}选项无效，请输入列表中的编号。${PLAIN}" >&2
+      sb_warn '无效选项，请按菜单输入编号。'
       continue
     fi
     default_idx=$idx
-    printf '正在验证 Reality 目标: %s ...\n' "$target" >&2
+    printf '正在验证 Reality 目标：%s\n' "$target" >&2
     if validate_reality_target "$target"; then
-      echo -e "${GREEN}Reality 目标验证通过。${PLAIN}" >&2
+      sb_success 'Reality 目标验证通过。' >&2
       echo "$target"
       return 0
     fi
-    echo -e "${YELLOW}验证未通过，节点尚未创建，已选端口保留。请重新选择目标或修改手动域名。${PLAIN}" >&2
+    sb_warn '目标验证失败，请重新选择或输入域名。'
   done
 }
 
@@ -1211,21 +1204,25 @@ gen_reality_keypair() {
   "$SB_BIN" generate reality-keypair 2>/dev/null
 }
 
-# ---- metadata helpers (pbk storage) ----
-meta_set_pubkey() {
-  local tag=$1
-  local pubk=$2
-  init_meta_if_missing || return 1
-  local tmp
-  tmp=$(mktemp "${META_FILE}.new.XXXXXX") || return 1
-  _CLEANUP_FILES+=("$tmp")
-  if ! jq --arg t "$tag" --arg pk "$pubk" '
-    .[$t] = (.[$t] // {}) | .[$t].public_key = $pk
-  ' "$META_FILE" > "$tmp"; then
-    echo -e "${RED}节点元数据更新失败。${PLAIN}" >&2
-    return 1
-  fi
-  chmod 600 "$tmp" && mv -f "$tmp" "$META_FILE"
+# 标签用于关联路由和元数据。编辑端口后，原端口可用于创建新节点。
+new_node_tag() {
+  local base=$1 tag=$1 suffix=2 tags
+  tags=$(jq -r '.inbounds[]?.tag // empty' "$SB_CONF_FILE") || return 1
+  while grep -Fxq -- "$tag" <<< "$tags"; do
+    tag="${base}_${suffix}"
+    ((suffix+=1))
+  done
+  printf '%s\n' "$tag"
+}
+
+stage_node_metadata() {
+  local target=$1 tag=$2 remark=$3 pubkey=${4:-}
+  jq -es --arg tag "$tag" --arg remark "$remark" --arg pk "$pubkey" '
+    if length != 1 or (.[0] | type) != "object" then error("节点元数据格式无效") else .[0] end |
+    if $pk != "" then .[$tag].public_key = $pk else . end |
+    if $remark != "" then .[$tag].remark = $remark
+    else if has($tag) then del(.[$tag].remark) else . end end
+  ' "$META_FILE" > "$target"
 }
 
 meta_get_pubkey() {
@@ -1234,14 +1231,24 @@ meta_get_pubkey() {
   jq -r --arg t "$tag" '.[$t].public_key // empty' "$META_FILE" 2>/dev/null
 }
 
-meta_del_tag() {
-  local tag=$1
-  [[ -f "$META_FILE" ]] || return
-  local tmp
-  tmp=$(mktemp "${META_FILE}.new.XXXXXX") || return 1
-  _CLEANUP_FILES+=("$tmp")
-  jq --arg t "$tag" 'del(.[$t])' "$META_FILE" > "$tmp" || return 1
-  chmod 600 "$tmp" && mv -f "$tmp" "$META_FILE"
+meta_get_remark() {
+  jq -rs --arg tag "$1" '
+    if length != 1 or (.[0] | type) != "object" then error("节点元数据格式无效") else .[0] end |
+    (.[$tag] | objects | .remark | strings) // "" | gsub("[[:cntrl:]]"; " ")
+  ' "$META_FILE"
+}
+
+read_node_remark() {
+  local prompt=$1 LC_ALL=C.UTF-8
+  while read -rp "$prompt"; do
+    REPLY=${REPLY%$'\r'}
+    if [[ "$REPLY" == *[[:cntrl:]]* || ${#REPLY} -gt 240 ]]; then
+      sb_warn '备注最多 240 字符，请移除控制字符后重试。'
+    else
+      return 0
+    fi
+  done
+  return 1
 }
 
 get_public_ip() {
@@ -1275,22 +1282,30 @@ urlencode() {
 }
 
 show_node_info() {
-  local tag=$1
+  local tag=$1 node=${2:-}
+  if [[ -z "$node" ]]; then node=$(get_sb_node "$tag") || return 1; fi
   local ip; ip=$(get_public_ip)
   local display_ip="$ip"
   [[ "$ip" == *:* ]] && display_ip="[$ip]"
 
-  local node; node=$(jq -c --arg t "$tag" '.inbounds[] | select(.tag==$t)' "$SB_CONF_FILE" 2>/dev/null)
-  [[ -z "$node" ]] && { echo -e "${RED}未找到节点: $tag${PLAIN}"; return; }
-
-  local port proto
+  local port proto network remark share_name
   port=$(echo "$node" | jq -r '.listen_port')
   proto=$(echo "$node" | jq -r '.type')
+  network=$(echo "$node" | jq -r '.network // ""')
+  if ! remark=$(meta_get_remark "$tag" 2>/dev/null); then
+    remark=''
+    sb_warn '无法读取节点备注。'
+  fi
+  share_name=$(urlencode "$tag")
+  case $(network_mode_for_type "$proto" "$network") in
+    tcp) network=TCP ;;
+    udp) network=UDP ;;
+    both) network='TCP / UDP' ;;
+  esac
 
-  echo -e "\n${BLUE}--- 节点详情: ${tag} ---${PLAIN}"
-  echo -e "地址: ${ip}"
-  echo -e "端口: ${port}"
-  echo -e "协议: ${proto}"
+  sb_heading '节点详情'
+  printf '节点标签：%s\n备注：%s\n地址：%s\n端口：%s\n协议：%s\n监听：%s\n' \
+    "$tag" "${remark:-未填写}" "$ip" "$port" "$proto" "$network"
 
   if [[ "$proto" == "vless" ]]; then
     local uuid flow sni sid pubk
@@ -1300,21 +1315,16 @@ show_node_info() {
     sid=$(echo "$node" | jq -r '.tls.reality.short_id[0]')
     pubk=$(meta_get_pubkey "$tag")
 
-    echo -e "UUID: ${uuid}"
-    echo -e "Flow: ${flow}"
-    echo -e "SNI : ${sni}"
-    echo -e "SID : ${sid}"
-    echo -e "PBK : ${pubk:-<未保存>}"
+    printf 'UUID：%s\nFlow：%s\nSNI：%s\nSID：%s\nPBK：%s\n' \
+      "$uuid" "$flow" "$sni" "$sid" "${pubk:-未保存}"
 
     if [[ -n "$pubk" ]]; then
-      local link="vless://${uuid}@${display_ip}:${port}?encryption=none&flow=${flow}&security=reality&sni=${sni}&fp=chrome&pbk=${pubk}&sid=${sid}&type=tcp&headerType=none#${tag}"
-      echo -e "\n${GREEN}>>> 分享链接:${PLAIN}\n${link}"
-      if command -v qrencode >/dev/null 2>&1; then
-        echo -e "\n${YELLOW}>>> 二维码:${PLAIN}"
-        qrencode -t ANSIUTF8 "$link"
-      fi
+      local link="vless://${uuid}@${display_ip}:${port}?encryption=none&flow=${flow}&security=reality&sni=${sni}&fp=chrome&pbk=${pubk}&sid=${sid}&type=tcp&headerType=none#${share_name}"
+      sb_heading '分享链接'
+      printf '%s\n' "$link"
+      show_node_qr "$link"
     else
-      echo -e "${YELLOW}提示：该节点未在 ${META_FILE} 中找到 public_key(pbK)，无法生成完整 vless:// 链接。${PLAIN}"
+      sb_warn "节点缺少 Reality 公钥，无法生成分享链接（${META_FILE}）。"
     fi
 
   elif [[ "$proto" == "shadowsocks" ]]; then
@@ -1322,47 +1332,54 @@ show_node_info() {
     method=$(echo "$node" | jq -r '.method')
     pass=$(echo "$node" | jq -r '.password')
     # SIP022: Shadowsocks 2022 userinfo 使用明文方法名和百分号编码密码。
-    link="ss://$(urlencode "$method"):$(urlencode "$pass")@${display_ip}:${port}#$(urlencode "$tag")"
-    echo -e "Method: ${method}"
-    echo -e "Pass  : ${pass}"
-    echo -e "\n${GREEN}>>> 分享链接:${PLAIN}\n${link}"
-    if command -v qrencode >/dev/null 2>&1; then
-      echo -e "\n${YELLOW}>>> 二维码:${PLAIN}"
-      qrencode -t ANSIUTF8 "$link"
-    fi
+    link="ss://$(urlencode "$method"):$(urlencode "$pass")@${display_ip}:${port}#${share_name}"
+    printf '加密方式：%s\n密码：%s\n' "$method" "$pass"
+    sb_heading '分享链接'
+    printf '%s\n' "$link"
+    show_node_qr "$link"
   fi
   echo
 }
 
-add_reality() {
-  echo -e "${BLUE}>>> 添加 VLESS-Vision-REALITY 节点${PLAIN}"
-  [[ -x "$SB_BIN" ]] || { echo -e "${RED}未安装 sing-box，请先选择菜单 1 安装。${PLAIN}"; return 1; }
+show_node_qr() {
+  local format=UTF8
+  command -v qrencode >/dev/null 2>&1 || return 0
+  [[ -z "$PLAIN" ]] || format=ANSIUTF8
+  sb_heading '二维码'
+  qrencode -t "$format" "$1"
+}
 
-  local port sni rc
+add_reality() {
+  sb_heading '添加 Reality 节点'
+  [[ -x "$SB_BIN" ]] || { sb_error "未安装 sing-box，请先在「组件维护」安装。"; return 1; }
+
+  local port sni rc remark tag meta
   port=$(prompt_node_port 443 "默认") || {
     rc=$?
     [[ "$rc" -eq 2 ]] && return 0
     return "$rc"
   }
-  echo "已选择端口: ${port}"
+  printf '已选择端口：%s\n' "$port"
   sni=$(pick_sni) || {
     rc=$?
     [[ "$rc" -eq 2 ]] && return 0
-    echo -e "${RED}未选择通过验证的 Reality 目标，节点未创建。${PLAIN}" >&2
+    sb_error "未选择通过验证的 Reality 目标，节点未创建。"
     return "$rc"
   }
+  read_node_remark '备注（可留空）： ' || return 0
+  remark=$REPLY
   local uuid; uuid=$(gen_uuid)
 
   local keypair; keypair=$(gen_reality_keypair)
-  [[ -z "$keypair" ]] && { echo -e "${RED}生成 Reality keypair 失败。${PLAIN}"; return 1; }
+  [[ -z "$keypair" ]] && { sb_error "生成 Reality keypair 失败。"; return 1; }
 
   local privk pubk
   privk=$(echo "$keypair" | awk -F': *' 'tolower($1)~/(privatekey|private key)/{print $2}' | head -1 | tr -d '\r" ')
   pubk=$(echo "$keypair" | awk -F': *' 'tolower($1)~/(publickey|public key)/{print $2}' | head -1 | tr -d '\r" ')
-  [[ -z "$privk" || -z "$pubk" ]] && { echo -e "${RED}解析 Reality keypair 失败。${PLAIN}"; return 1; }
+  [[ -z "$privk" || -z "$pubk" ]] && { sb_error "解析 Reality keypair 失败。"; return 1; }
 
   local sid; sid=$(openssl rand -hex 4)
-  local tag="reality_${port}"
+  tag=$(new_node_tag "reality_${port}") || return 1
 
   local tmp; tmp=$(mktemp /tmp/sb_cfg.json.XXXXXX) || return 1
   _CLEANUP_FILES+=("$tmp")
@@ -1370,7 +1387,7 @@ add_reality() {
   cp "$SB_CONF_FILE" "$tmp" || return 1
 
   ensure_private_reject_rule "$tmp" || {
-    echo -e "${RED}无法生成基础安全路由规则。${PLAIN}" >&2
+    sb_error "无法生成基础安全路由规则。"
     return 1
   }
 
@@ -1396,40 +1413,39 @@ add_reality() {
       }
     }]
   ' "$tmp" > "${tmp}.1" || ! mv "${tmp}.1" "$tmp"; then
-    echo -e "${RED}Reality 配置生成失败。${PLAIN}" >&2
+    sb_error "Reality 配置生成失败。"
     return 1
   fi
 
-  if safe_save_config "$tmp"; then
-    rm -f "$tmp"
-    if ! meta_set_pubkey "$tag" "$pubk"; then
-      echo -e "${YELLOW}节点已运行，但 Public Key 元数据保存失败，分享链接暂不可用。${PLAIN}" >&2
-    fi
-    if ! open_port "$port" tcp; then
-      echo -e "${YELLOW}Reality 节点已运行，但 TCP/${port} 防火墙规则添加失败，请手动放行。${PLAIN}" >&2
-    fi
+  meta=$(mktemp "${META_FILE}.stage.XXXXXX") || return 1
+  _CLEANUP_FILES+=("$meta")
+  stage_node_metadata "$meta" "$tag" "$remark" "$pubk" || return 1
+  if safe_save_config "$tmp" "$meta"; then
+    rm -f "$tmp" "$meta"
     show_node_info "$tag"
   else
-    rm -f "$tmp"
+    rm -f "$tmp" "$meta"
     return 1
   fi
 }
 
 add_ss2022() {
-  echo -e "${BLUE}>>> 添加 Shadowsocks-2022 节点${PLAIN}"
-  [[ -x "$SB_BIN" ]] || { echo -e "${RED}未安装 sing-box，请先选择菜单 1 安装。${PLAIN}"; return 1; }
-  local port default_port rc
-  default_port=$(get_random_port)
+  sb_heading '添加 SS2022 节点'
+  [[ -x "$SB_BIN" ]] || { sb_error "未安装 sing-box，请先在「组件维护」安装。"; return 1; }
+  local port default_port rc remark tag meta
+  default_port=$(get_random_port) || return 1
   port=$(prompt_node_port "$default_port" "随机") || {
     rc=$?
     [[ "$rc" -eq 2 ]] && return 0
     return "$rc"
   }
+  read_node_remark '备注（可留空）： ' || return 0
+  remark=$REPLY
 
   local method="$SS2022_METHOD"
   local key; key=$("$SB_BIN" generate rand --base64 "$SS2022_KEY_BYTES" 2>/dev/null)
-  [[ -n "$key" ]] || { echo -e "${RED}生成 Shadowsocks-2022 密钥失败。${PLAIN}"; return 1; }
-  local tag="ss_${port}"
+  [[ -n "$key" ]] || { sb_error "生成 Shadowsocks-2022 密钥失败。"; return 1; }
+  tag=$(new_node_tag "ss_${port}") || return 1
 
   local tmp; tmp=$(mktemp /tmp/sb_cfg.json.XXXXXX) || return 1
   _CLEANUP_FILES+=("$tmp")
@@ -1437,7 +1453,7 @@ add_ss2022() {
   cp "$SB_CONF_FILE" "$tmp" || return 1
 
   ensure_private_reject_rule "$tmp" || {
-    echo -e "${RED}无法生成基础安全路由规则。${PLAIN}" >&2
+    sb_error "无法生成基础安全路由规则。"
     return 1
   }
 
@@ -1452,302 +1468,478 @@ add_ss2022() {
       "password": $key
     }]
   ' "$tmp" > "${tmp}.1" || ! mv "${tmp}.1" "$tmp"; then
-    echo -e "${RED}Shadowsocks-2022 配置生成失败。${PLAIN}" >&2
+    sb_error "Shadowsocks-2022 配置生成失败。"
     return 1
   fi
 
-  if safe_save_config "$tmp"; then
-    rm -f "$tmp"
-    if ! open_port "$port" both; then
-      echo -e "${YELLOW}Shadowsocks 节点已运行，但 TCP/UDP ${port} 防火墙规则添加失败，请手动放行。${PLAIN}" >&2
-    fi
+  meta=$(mktemp "${META_FILE}.stage.XXXXXX") || return 1
+  _CLEANUP_FILES+=("$meta")
+  stage_node_metadata "$meta" "$tag" "$remark" || return 1
+  if safe_save_config "$tmp" "$meta"; then
+    rm -f "$tmp" "$meta"
     show_node_info "$tag"
   else
-    rm -f "$tmp"
+    rm -f "$tmp" "$meta"
     return 1
   fi
 }
 
-_NODE_COUNT=0
+load_sb_nodes() {
+  local metadata=$META_FILE
+  SB_NODE_COUNT=0
+  if ! jq -es 'length == 1 and (.[0] | type == "object")' "$metadata" >/dev/null 2>&1; then
+    sb_warn '节点元数据无法读取，列表显示原有标签。'
+    metadata=/dev/null
+  fi
+  SB_NODES=$(jq -ce --slurpfile meta "$metadata" '
+      [.inbounds[]? |
+       select((.type == "vless" and ((.tag // "") | startswith("reality_"))) or
+              (.type == "shadowsocks" and ((.tag // "") | startswith("ss_")))) |
+       {tag, port: .listen_port, config: ., label: (if .type == "vless" then "Reality" else "SS2022" end),
+        remark: (($meta[0][.tag] | objects | .remark | strings) // "")}]
+  ' "$SB_CONF_FILE") || { SB_NODES='[]'; return 1; }
+  SB_NODE_COUNT=$(jq -r 'length' <<< "$SB_NODES")
+}
 
-get_node_count() {
-  local count
-  count=$(jq -r '[.inbounds[]? | select((.tag // "") | test("^(reality_|ss_)"))] | length' "$SB_CONF_FILE" 2>/dev/null) || count=0
-  [[ "$count" =~ ^[0-9]+$ ]] || count=0
-  echo "$count"
+sb_terminal_columns() {
+  local columns=80 size
+  if [[ -t 0 ]]; then
+    size=$(stty size 2>/dev/null) || size=''
+    if [[ "$size" =~ ^[0-9]+[[:space:]]+([1-9][0-9]{0,4})$ ]]; then
+      columns=${BASH_REMATCH[1]}
+    fi
+  fi
+  printf '%s\n' "$columns"
+}
+
+short_node_label() {
+  local text=$1 limit=$2 LC_ALL=C.UTF-8
+  local i char code width columns=0 preview=''
+  if (( limit < 3 )); then return; fi
+  text=${text//[[:cntrl:]]/ }
+  for ((i=0; i<${#text}; i++)); do
+    char=${text:i:1}
+    printf -v code '%d' "'$char"
+    width=1
+    # Terminal cells for combining marks and common full-width characters.
+    if (( (code >= 0x0300 && code <= 0x036f) || code == 0x200d ||
+          (code >= 0xfe00 && code <= 0xfe0f) )); then
+      width=0
+    elif (( (code >= 0x1100 && code <= 0x115f) || (code >= 0x2e80 && code <= 0xa4cf) ||
+            (code >= 0xac00 && code <= 0xd7a3) || (code >= 0xf900 && code <= 0xfaff) ||
+            (code >= 0xfe10 && code <= 0xfe6f) || (code >= 0xff01 && code <= 0xff60) ||
+            (code >= 0xffe0 && code <= 0xffe6) || (code >= 0x1f300 && code <= 0x1faff) ||
+            (code >= 0x20000 && code <= 0x3fffd) )); then
+      width=2
+    fi
+    ((columns+=width))
+    if (( columns > limit )); then
+      printf '%s…' "$preview"
+      return
+    fi
+    if (( columns < limit )); then preview+=$char; fi
+  done
+  printf '%s' "$text"
 }
 
 list_nodes() {
-  local mode=${1:-full}
-  local nodes tag type port type_label
-  if [[ "$mode" == "full" ]]; then
-    echo -e "${BLUE}========================================================================${PLAIN}"
-    echo -e "  当前节点"
-    echo -e "${BLUE}========================================================================${PLAIN}"
+  local columns rows id type port note
+  if (( SB_NODE_COUNT == 0 )); then
+    printf '%b暂无节点。%b\n' "$YELLOW" "$PLAIN"
+    return
   fi
-  echo " ID    类型          端口      节点标签"
-  echo "------------------------------------------------------------------------"
-  _NODE_COUNT=0
+  columns=$(sb_terminal_columns)
+  if (( columns >= 48 )); then
+    printf '%s\n' 'ID    协议      端口   备注 / 节点标签'
+  fi
+  rows=$(jq -r 'to_entries[] |
+    [(.key + 1 | tostring), .value.label, (.value.port | tostring),
+     (if .value.remark != "" then .value.remark else .value.tag end | gsub("[[:cntrl:]]"; " "))] |
+    join("\u001f")' <<< "$SB_NODES") || return 1
+  while IFS=$'\x1f' read -r id type port note; do
+    if (( columns >= 48 )); then
+      printf '#%-4s %-9s %-6s %s\n' "$id" "$type" "$port" "$(short_node_label "$note" "$((columns - 23))")"
+    else
+      printf '#%s  %s  %s\n  %s\n' "$id" "$type" "$port" "$(short_node_label "$note" "$((columns - 3))")"
+    fi
+  done <<< "$rows"
+}
 
-  nodes=$(jq -r '
-    .inbounds[]? |
-    select((.tag // "") | test("^(reality_|ss_)")) |
-    [.tag, .type, .listen_port] | @tsv
-  ' "$SB_CONF_FILE" 2>/dev/null) || nodes=""
-  if [[ -z "$nodes" ]]; then
-    echo -e " ${YELLOW}暂无节点，请先添加 Reality 或 SS2022 节点。${PLAIN}"
-    echo "------------------------------------------------------------------------"
+select_node_id() {
+  local id
+  (( SB_NODE_COUNT > 0 )) || return 1
+  while read -rp '输入节点序号（0 返回）： ' id; do
+    id=$(strip_cr "$id")
+    if [[ "$id" =~ ^[0-9]{1,9}$ ]]; then
+      id=$((10#$id))
+      (( id > 0 )) || return 1
+      if (( id <= SB_NODE_COUNT )); then
+        printf '%s\n' "$id"
+        return
+      fi
+    fi
+    sb_warn '节点序号无效。'
+  done
+  return 1
+}
+
+get_sb_node() {
+  local node expected=${2:-}
+  node=$(jq -ce --arg tag "$1" '
+    [.inbounds[]? | select(.tag == $tag)] |
+    if length == 1 then .[0] else error("节点不存在或标签重复") end
+  ' "$SB_CONF_FILE") || return 1
+  if [[ -n "$expected" && "$node" != "$expected" ]]; then
+    sb_error '节点已发生变化，请返回列表重新选择。'
+    return 1
+  fi
+  printf '%s\n' "$node"
+}
+
+edit_node() {
+  local tag=$1 node port new_port old_remark new_remark tmp meta='' rc
+  node=$(get_sb_node "$tag" "${2:-}") || return 1
+  port=$(jq -er '.listen_port' <<< "$node") || return 1
+  old_remark=$(meta_get_remark "$tag") || return 1
+  printf '当前端口：%s\n当前备注：%s\n' "$port" "${old_remark:-未填写}"
+  new_port=$(prompt_node_port "$port" "回车保留 " "$port") || {
+    rc=$?
+    [[ "$rc" -eq 2 ]] && return 0
+    return "$rc"
+  }
+  read_node_remark '新备注（回车保留，输入 - 清空）： ' || return 0
+  case "$REPLY" in
+    '') new_remark=$old_remark ;;
+    -) new_remark='' ;;
+    *) new_remark=$REPLY ;;
+  esac
+  if [[ "$new_port" == "$port" && "$new_remark" == "$old_remark" ]]; then
+    printf '没有修改。\n'
+    return 0
+  fi
+  if [[ "$new_port" != "$port" ]]; then
+    printf '端口  %s → %s\n' "$port" "$new_port"
+  fi
+  if [[ "$new_remark" != "$old_remark" ]]; then
+    printf '备注  %s → %s\n' "${old_remark:-未填写}" "${new_remark:-未填写}"
+  fi
+  sb_confirm '保存修改？' || { printf '已取消。\n'; return 0; }
+
+  if [[ "$new_remark" != "$old_remark" ]]; then
+    meta=$(mktemp "${META_FILE}.stage.XXXXXX") || return 1
+    _CLEANUP_FILES+=("$meta")
+    stage_node_metadata "$meta" "$tag" "$new_remark" || return 1
+  fi
+  if [[ "$new_port" == "$port" ]]; then
+    run_sb_transaction metadata atomic_replace_file "$meta" "$META_FILE" 600 || return 1
+    rm -f -- "$meta"
+    sb_success '备注已保存。'
     return
   fi
 
-  while IFS=$'\t' read -r tag type port; do
-    [[ -z "$tag" ]] && continue
-    _NODE_COUNT=$((_NODE_COUNT+1))
-    case "$type" in
-      vless) type_label="Reality" ;;
-      shadowsocks) type_label="SS2022" ;;
-      *) type_label="$type" ;;
-    esac
-    printf " [%d]   %-12s  %-8s  %s\n" "$_NODE_COUNT" "$type_label" "$port" "$tag"
-  done <<< "$nodes"
-  echo "------------------------------------------------------------------------"
-}
-
-get_node_tag_by_id() {
-  local target=$1
-  local i=0
-  local nodes; nodes=$(jq -c '.inbounds[]?' "$SB_CONF_FILE" 2>/dev/null) || true
-  [[ -z "$nodes" ]] && return
-  while IFS= read -r node; do
-    [[ -z "$node" ]] && continue
-    local tag
-    tag=$(echo "$node" | jq -r '.tag')
-    if [[ "$tag" == reality_* || "$tag" == ss_* ]]; then
-      i=$((i+1))
-      if [[ "$i" -eq "$target" ]]; then echo "$tag"; return; fi
-    fi
-  done <<< "$nodes"
+  tmp=$(mktemp "${SB_CONF_FILE}.stage.XXXXXX") || return 1
+  _CLEANUP_FILES+=("$tmp")
+  jq --arg tag "$tag" --argjson port "$new_port" \
+    '(.inbounds[] | select(.tag == $tag)).listen_port = $port' "$SB_CONF_FILE" > "$tmp" || return 1
+  is_port_available "$new_port" || return 1
+  safe_save_config "$tmp" "$meta" || return 1
+  rm -f -- "$tmp"
+  [[ -z "$meta" ]] || rm -f -- "$meta"
+  printf '请在客户端更新端口，或从「查看与分享」复制新链接。\n'
 }
 
 delete_node() {
-  list_nodes
-  [[ "$_NODE_COUNT" -eq 0 ]] && return
-
-  read -p "请输入要删除的节点 ID (0 返回): " id
-  id=$(strip_cr "$id")
-  [[ "$id" == "0" ]] && return
-  if ! [[ "$id" =~ ^[0-9]+$ ]] || [[ "$id" -lt 1 ]] || [[ "$id" -gt "$_NODE_COUNT" ]]; then
-    echo -e "${RED}ID 无效。${PLAIN}"
-    return
-  fi
-
-  local tag; tag=$(get_node_tag_by_id "$id")
-  [[ -z "$tag" ]] && { echo -e "${RED}未找到节点。${PLAIN}"; return; }
-
-  local port proto
-  port=$(jq -r --arg t "$tag" '.inbounds[] | select(.tag==$t) | .listen_port' "$SB_CONF_FILE" 2>/dev/null)
-  proto=$(jq -r --arg t "$tag" '.inbounds[] | select(.tag==$t) | .type' "$SB_CONF_FILE" 2>/dev/null)
-  echo -e "${YELLOW}正在删除: ${tag} ...${PLAIN}"
-
-  local tmp; tmp=$(mktemp /tmp/sb_cfg.json.XXXXXX) || return 1
-  _CLEANUP_FILES+=("$tmp")
-  if ! jq --arg t "$tag" '
-    del(.inbounds[] | select(.tag==$t)) |
-    .route.rules |= [ .[] | select((.inbound // [] | index($t)) | not) ]
-  ' "$SB_CONF_FILE" > "$tmp"; then
-    echo -e "${RED}节点删除配置生成失败。${PLAIN}" >&2
-    return 1
-  fi
-
-  if safe_save_config "$tmp"; then
-    rm -f "$tmp"
-    local cleanup_rc=0
-    if [[ -n "$port" && "$port" != null ]] && ! close_port "$port" "$(network_mode_for_type "$proto")"; then
-      echo "节点配置已删除，但端口防火墙清理失败。" >&2
-      cleanup_rc=1
-    fi
-    meta_del_tag "$tag" || { echo "节点已删除，但元数据清理失败。" >&2; cleanup_rc=1; }
-    [[ "$cleanup_rc" -eq 0 ]] || return 1
-    echo -e "${GREEN}删除完成。${PLAIN}"
-  else
-    rm -f "$tmp"
-    return 1
-  fi
+  local tag=$1 node port tmp meta
+  node=$(get_sb_node "$tag" "${2:-}") || return 1
+  port=$(jq -er '.listen_port' <<< "$node") || return 1
+  sb_confirm "删除端口 $port 上的节点？" || { printf '已取消。\n'; return 0; }
+  tmp=$(mktemp "${SB_CONF_FILE}.stage.XXXXXX") || return 1
+  meta=$(mktemp "${META_FILE}.stage.XXXXXX") || { rm -f -- "$tmp"; return 1; }
+  _CLEANUP_FILES+=("$tmp" "$meta")
+  jq --arg tag "$tag" '
+    del(.inbounds[] | select(.tag == $tag)) |
+    if .route.rules then .route.rules |= map(
+      if .inbound == $tag then empty
+      elif (.inbound | type) == "array" and (.inbound | index($tag)) != null
+      then .inbound -= [$tag] | select(.inbound | length > 0)
+      else . end)
+    else . end
+  ' "$SB_CONF_FILE" > "$tmp" || return 1
+  jq -es --arg tag "$tag" '
+    if length != 1 or (.[0] | type) != "object" then error("节点元数据格式无效") else .[0] end |
+    del(.[$tag])
+  ' "$META_FILE" > "$meta" || return 1
+  safe_save_config "$tmp" "$meta" || return 1
+  rm -f -- "$tmp" "$meta"
+  sb_success '节点已删除。'
 }
 
 update_script() {
-  echo -e "${BLUE}>>> 更新脚本...${PLAIN}"
+  sb_heading '更新管理脚本'
   local tmp
   tmp=$(mktemp "${INSTALL_PATH}.update.XXXXXX") || {
-    echo -e "${RED}无法创建更新临时文件，现有脚本未被覆盖。${PLAIN}" >&2
+    sb_error "无法创建更新临时文件，现有脚本未被覆盖。"
     return 1
   }
   _CLEANUP_FILES+=("$tmp")
 
   if ! curl -fL --progress-bar -o "$tmp" --connect-timeout 8 --max-time 20 "$(fresh_script_url)"; then
-    echo -e "${RED}下载失败：${SCRIPT_URL}，现有脚本未被覆盖。${PLAIN}"
+    sb_error "下载失败：${SCRIPT_URL}，现有脚本未被覆盖。"
     return 1
   fi
   if ! validate_script_candidate "$tmp"; then
-    echo -e "${RED}远程脚本格式或 Bash 语法校验失败，现有脚本未被覆盖。${PLAIN}"
+    sb_error "远程脚本格式或 Bash 语法校验失败，现有脚本未被覆盖。"
     return 1
   fi
 
-  local new_ver
+  local new_ver installed_ver=''
   new_ver=$(grep -E '^SCRIPT_VERSION=' "$tmp" | head -1 | cut -d'"' -f2)
-  if version_is_older "$new_ver" "$SCRIPT_VERSION"; then
-    echo -e "${RED}拒绝降级：远端 v${new_ver} 低于当前 v${SCRIPT_VERSION}。${PLAIN}" >&2
+  if [[ -f "$INSTALL_PATH" ]]; then
+    installed_ver=$(grep -E '^SCRIPT_VERSION=' "$INSTALL_PATH" | head -1 | cut -d'"' -f2)
+  fi
+  if version_is_older "$new_ver" "$SCRIPT_VERSION" ||
+     { [[ "$installed_ver" =~ ^[0-9]+([.][0-9]+)*$ ]] && version_is_older "$new_ver" "$installed_ver"; }; then
+    sb_error "拒绝降级：远端 v${new_ver} 低于当前运行或已安装版本。"
     return 1
   fi
   if [[ "$new_ver" == "$SCRIPT_VERSION" ]] && cmp -s "$tmp" "$INSTALL_PATH"; then
-    echo -e "${GREEN}已是最新版本 (v${SCRIPT_VERSION})。${PLAIN}"
+    printf '已是最新版本 v%s。\n' "$SCRIPT_VERSION"
     return 0
   fi
   if [[ "$new_ver" == "$SCRIPT_VERSION" ]]; then
-    echo -e "${YELLOW}检测到同版本内容修订，将继续更新。${PLAIN}"
+    printf '正在应用同版本脚本的更新…\n'
   fi
 
   if ! chmod 755 "$tmp" || ! mv -f "$tmp" "$INSTALL_PATH"; then
-    echo -e "${RED}替换脚本失败，现有脚本保持不变。${PLAIN}" >&2
+    sb_error "替换脚本失败，现有脚本保持不变。"
     return 1
   fi
-  echo -e "${GREEN}更新完成：v${SCRIPT_VERSION} -> v${new_ver}${PLAIN}"
+  sb_success "管理脚本已更新（v${SCRIPT_VERSION} → v${new_ver}）。"
+  exec 9>&-
   exec "$INSTALL_PATH"
 }
 
 uninstall_all() {
-  echo -e "${RED}!!! 危险操作：卸载 sing-box + 删除全部配置 !!!${PLAIN}"
-  read -p "确认请输入 yes: " cf
-  cf=$(strip_cr "$cf")
-  [[ "${cf,,}" != "yes" ]] && return
+  local cf
+  sb_heading '卸载 sing-box'
+  sb_warn '将删除核心和全部节点配置。'
+  if ! read -rp '请输入 yes 确认卸载： ' cf || [[ $(strip_cr "$cf") != [yY][eE][sS] ]]; then
+    printf '已取消。\n'
+    return 0
+  fi
 
   if ! service_stop; then
-    echo -e "${RED}sing-box 停止失败；为避免服务状态与清理结果不一致，已取消卸载。${PLAIN}" >&2
+    sb_error "sing-box 停止失败；为避免服务状态与清理结果不一致，已取消卸载。"
     return 1
   fi
 
-  local ports p proto tag
-  if [[ -f "$SB_CONF_FILE" ]]; then
-    ports=$(jq -r '.inbounds[]? | select(.listen_port != null) | [.listen_port, .type, .tag] | @tsv' "$SB_CONF_FILE") || {
-      echo "端口配置读取失败，已停止卸载。" >&2; return 1;
-    }
-    while IFS=$'\t' read -r p proto tag; do
-      [[ -n "$p" ]] || continue
-      [[ "$tag" != relay_* ]] || continue
-      close_port "$p" "$(network_mode_for_type "$proto")" || {
-        echo "端口 $p 的防火墙清理失败，文件已保留。" >&2; return 1;
-      }
-    done <<< "$ports"
-  fi
-  remove_service_definition || { echo "服务清理失败，卸载未完成，请排查后重试。" >&2; return 1; }
-  rm -rf "$SB_CONF_DIR" "$WORK_DIR" || { echo "配置删除失败，卸载未完成。" >&2; return 1; }
-  rm -f "$SB_BIN" "$OPENRC_LOG_FILE" || { echo "程序或日志删除失败，卸载未完成。" >&2; return 1; }
-  rm -f "$INSTALL_PATH" || { echo "快捷命令删除失败，卸载未完成。" >&2; return 1; }
+  remove_service_definition || { sb_error '服务清理失败，卸载未完成。'; return 1; }
+  rm -rf "$SB_CONF_DIR" "$WORK_DIR" || { sb_error '配置删除失败，卸载未完成。'; return 1; }
+  rm -f "$SB_BIN" "$OPENRC_LOG_FILE" || { sb_error '程序或日志删除失败，卸载未完成。'; return 1; }
+  rm -f "$INSTALL_PATH" || { sb_error '快捷命令删除失败，卸载未完成。'; return 1; }
 
-  echo -e "${GREEN}卸载完成。${PLAIN}"
+  sb_success 'sing-box 已卸载。'
   exit 0
 }
 
-main_menu() {
-  local choice id t
-  check_deps
-  require_service_manager || exit 1
-  init_meta_if_missing || exit 1
-  if [[ ! -x "$SB_BIN" ]]; then
-    echo -e "${YELLOW}未检测到 sing-box 核心，正在自动安装...${PLAIN}"
-    install_singbox || exit 1
-  else
-    migrate_config_if_needed || {
-      echo -e "${RED}配置迁移失败，现有配置未被静默覆盖。${PLAIN}" >&2
-      pause_to_menu
-    }
+configure_menu_colors() {
+  local colors
+  if [[ -t 0 && -t 1 && -z ${NO_COLOR+x} && -n ${TERM:-} && $TERM != dumb && $TERM != *-mono ]]; then
+    if command -v tput >/dev/null && colors=$(tput colors 2>/dev/null) && [[ "$colors" =~ ^-?[0-9]+$ ]]; then
+      (( colors < 8 )) || return 0
+    else
+      case ${TERM:-} in
+        *-mono) ;;
+        *color*|xterm*|screen*|tmux*|linux|rxvt*|alacritty*|foot*|kitty|wezterm) return 0 ;;
+      esac
+    fi
   fi
+  RED='' GREEN='' YELLOW='' BLUE='' TITLE='' PLAIN=''
+}
+
+sb_heading() {
+  printf '\n%b%s%b\n' "$TITLE" "$1" "$PLAIN"
+}
+
+sb_option() {
+  printf '  %b%2s.%b %b%s%b\n' "$BLUE" "$1" "$PLAIN" "${3:-}" "$2" "$PLAIN"
+}
+
+sb_rule() {
+  printf '%b%s%b\n' "$BLUE" '--------------------------------' "$PLAIN"
+}
+
+read_sb_choice() {
+  read -rp '请选择编号： ' REPLY || return 1
+  REPLY=$(strip_cr "$REPLY")
+}
+
+show_sb_home() {
+  local version state tint
+  sb_heading 'sing-box 管理'
+  if [[ ! -x "$SB_BIN" ]]; then
+    version='未安装' state='核心未安装' tint=$YELLOW
+  else
+    version=$(get_current_sb_ver)
+    if [[ "$version" == unknown ]]; then version='版本未知'; else version="v$version"; fi
+    if service_is_active; then
+      state='运行中' tint=$GREEN
+    else
+      state='已停止' tint=$YELLOW
+    fi
+  fi
+  printf '核心 %s · %b%s%b · %s 个节点\n' "$version" "$tint" "$state" "$PLAIN" "$SB_NODE_COUNT"
+  sb_rule
+  list_nodes
+  sb_rule
+  sb_option 1 '添加节点'
+  sb_option 2 '管理节点'
+  sb_option 3 '查看与分享'
+  sb_option 4 '状态与日志'
+  sb_option 5 '组件维护'
+  printf '\n'
+  if [[ ${VT_SB_FROM_TOOLBOX:-} == 1 ]]; then
+    sb_option 0 '返回代理服务'
+  else
+    sb_option 0 '退出'
+  fi
+}
+
+add_node_menu() {
   while true; do
-    clear
-    echo -e "${BLUE}========================================================================${PLAIN}"
-    echo -e "  SB 多协议管理 · v${SCRIPT_VERSION}"
-    echo -e "${BLUE}========================================================================${PLAIN}"
-
-    local st ver ver_text="" node_count
-    ver=$(get_current_sb_ver)
-    [[ "$ver" != "none" && "$ver" != "unknown" ]] && ver_text=" v${ver}"
-    if [[ ! -x "$SB_BIN" ]]; then
-      st="${YELLOW}● 未安装${PLAIN}"
-    elif service_is_active; then
-      st="${GREEN}● 运行中${PLAIN}"
-    else
-      st="${RED}● 已停止${PLAIN}"
-    fi
-    node_count=$(get_node_count)
-
-    echo -e " sing-box: ${st}${ver_text}    节点: ${node_count} 个"
-    echo "------------------------------------------------------------------------"
-    list_nodes compact
-    echo -e "${BLUE}========================================================================${PLAIN}"
-    echo
-    if [[ -x "$SB_BIN" ]]; then
-      echo " 1. 检查或更新 sing-box"
-    else
-      echo -e " 1. ${GREEN}安装 sing-box${PLAIN}"
-    fi
-    echo -e " 2. ${GREEN}添加 Reality 节点${PLAIN}"
-    echo -e " 3. ${GREEN}添加 SS2022 节点${PLAIN}"
-    echo " 4. 查看节点详情与分享"
-    echo " 5. 删除节点"
-    echo " 6. 更新 SB 脚本"
-    echo -e " 7. ${RED}卸载全部${PLAIN}"
-    echo " 8. 查看状态、检查配置与日志"
-    echo " 0. 退出"
-    echo -e "${BLUE}========================================================================${PLAIN}"
-    if ! read -rp " 请输入选项: " choice; then
-      echo
-      echo "输入已结束，退出 SB 管理。"
-      return 0
-    fi
-    choice=$(strip_cr "$choice")
-
-    case "$choice" in
-      1) run_menu_action "安装或更新 sing-box" install_singbox; pause_to_menu ;;
-      2) run_menu_action "添加 Reality 节点" add_reality; pause_to_menu ;;
-      3) run_menu_action "添加 Shadowsocks 节点" add_ss2022; pause_to_menu ;;
-      4)
-        list_nodes
-        if [[ "$_NODE_COUNT" -gt 0 ]]; then
-          while true; do
-            if ! read -rp " 请输入节点 ID（0 返回主菜单）: " id; then
-              echo "输入已结束，返回主菜单。"
-              break
-            fi
-            id=$(strip_cr "$id")
-            if [[ ! "$id" =~ ^[0-9]+$ || ${#id} -gt 9 ]]; then
-              echo -e "${RED}节点 ID 无效，请重新输入，或输入 0 返回主菜单。${PLAIN}"
-              continue
-            fi
-            id=$((10#$id))
-            if [[ "$id" == "0" ]]; then
-              echo "已返回主菜单。"
-              break
-            fi
-            if [[ "$id" -ge 1 && "$id" -le "$_NODE_COUNT" ]]; then
-              t=$(get_node_tag_by_id "$id")
-              [[ -n "$t" ]] && show_node_info "$t"
-              break
-            fi
-            echo -e "${RED}节点 ID 无效，请重新输入，或输入 0 返回主菜单。${PLAIN}"
-          done
-        fi
-        pause_to_menu ;;
-      5) run_menu_action "删除节点" delete_node; pause_to_menu ;;
-      6) run_menu_action "更新 sb 管理脚本" update_script; pause_to_menu ;;
-      7) run_menu_action "卸载 sing-box" uninstall_all; pause_to_menu ;;
-      8) run_menu_action "状态与配置检查" show_status_and_logs; pause_to_menu ;;
-      0) echo "已退出 SB 管理。"; exit 0 ;;
-      *) echo -e "${RED}无效选项，请输入 0-8。${PLAIN}"; pause_to_menu ;;
+    sb_heading '添加节点'
+    sb_option 1 Reality
+    sb_option 2 SS2022
+    sb_option 0 '返回 sing-box 管理'
+    read_sb_choice || return 0
+    case "$REPLY" in
+      1) run_menu_action '添加 Reality 节点' with_sb_lock add_reality; pause_to_menu ;;
+      2) run_menu_action '添加 SS2022 节点' with_sb_lock add_ss2022; pause_to_menu ;;
+      0) return 0 ;;
+      *) sb_warn '无效选项，请按菜单输入编号。' ;;
     esac
   done
 }
 
-check_root
-init_meta_if_missing || exit 1
-init_config_if_missing || exit 1
-main_menu
+node_action_menu() {
+  local id=$1 selection=$2 tag node port remark proto
+  tag=$(jq -r '.tag' <<< "$selection") || return 1
+  node=$(jq -c '.config' <<< "$selection") || return 1
+  port=$(jq -r '.port' <<< "$selection") || return 1
+  proto=$(jq -r '.label' <<< "$selection") || return 1
+  remark=$(jq -r '.remark' <<< "$selection") || return 1
+  while true; do
+    sb_heading "管理节点 #$id · $proto · $port"
+    printf '%s\n' "$(short_node_label "${remark:-$tag}" "$(sb_terminal_columns)")"
+    sb_option 1 '编辑端口和备注'
+    sb_option 2 '删除节点' "$RED"
+    sb_option 0 '返回节点列表'
+    read_sb_choice || return 0
+    case "$REPLY" in
+      1) run_menu_action '编辑节点' with_sb_lock edit_node "$tag" "$node"; pause_to_menu; return 0 ;;
+      2) run_menu_action '删除节点' with_sb_lock delete_node "$tag" "$node"; pause_to_menu; return 0 ;;
+      0) return 0 ;;
+      *) sb_warn '无效选项，请按菜单输入编号。' ;;
+    esac
+  done
+}
+
+manage_nodes_menu() {
+  local id selection
+  while true; do
+    load_sb_nodes || return 1
+    sb_heading '管理节点'
+    list_nodes || return 1
+    if (( SB_NODE_COUNT == 0 )); then
+      pause_to_menu
+      return 0
+    fi
+    id=$(select_node_id) || return 0
+    selection=$(jq -c --argjson id "$id" '.[$id - 1]' <<< "$SB_NODES") || return 1
+    node_action_menu "$id" "$selection" || return 1
+  done
+}
+
+share_node_menu() {
+  local id selection tag node
+  if (( SB_NODE_COUNT == 0 )); then
+    printf '暂无节点。\n'
+    return 0
+  fi
+  # 保留首页显示的序号与标签对应关系。
+  id=$(select_node_id) || return 0
+  selection=$(jq -c --argjson id "$id" '.[$id - 1]' <<< "$SB_NODES") || return 1
+  tag=$(jq -r '.tag' <<< "$selection") || return 1
+  node=$(jq -c '.config' <<< "$selection") || return 1
+  get_sb_node "$tag" "$node" >/dev/null || return 1
+  show_node_info "$tag" "$node" || return 1
+  pause_to_menu
+}
+
+maintenance_menu() {
+  while true; do
+    sb_heading '组件维护'
+    if [[ ${VT_SB_OFFLINE:-} == true ]]; then
+      sb_option 1 '检查或更新核心（需联网）' "$YELLOW"
+      sb_option 2 '更新管理脚本（需联网）' "$YELLOW"
+    elif [[ -x "$SB_BIN" ]]; then
+      sb_option 1 '检查或更新核心'
+      sb_option 2 '更新管理脚本'
+    else
+      sb_option 1 '安装核心'
+      sb_option 2 '更新管理脚本'
+    fi
+    sb_option 3 '卸载 sing-box' "$RED"
+    sb_option 0 '返回 sing-box 管理'
+    read_sb_choice || return 0
+    if [[ ${VT_SB_OFFLINE:-} == true && "$REPLY" == [12] ]]; then
+      sb_warn '该操作需要访问 GitHub。'
+      pause_to_menu
+      continue
+    fi
+    case "$REPLY" in
+      1) run_menu_action '安装或更新核心' with_sb_lock install_singbox; pause_to_menu ;;
+      2) run_menu_action '更新管理脚本' with_sb_lock update_script; pause_to_menu ;;
+      3) run_menu_action '卸载 sing-box' with_sb_lock uninstall_all; pause_to_menu ;;
+      0) return 0 ;;
+      *) sb_warn '无效选项，请按菜单输入编号。' ;;
+    esac
+  done
+}
+
+prepare_sb_menu() {
+  init_meta_if_missing && init_config_if_missing || return 1
+  if [[ ! -x "$SB_BIN" ]]; then
+    printf '正在安装 sing-box 核心…\n'
+    install_singbox || return 1
+  elif ! migrate_config_if_needed; then
+    sb_error '配置迁移失败，请查看上方诊断。'
+    pause_to_menu
+  fi
+}
+
+main_menu() {
+  while true; do
+    load_sb_nodes || sb_error '无法读取节点列表。'
+    show_sb_home
+    read_sb_choice || return 0
+    case "$REPLY" in
+      1) add_node_menu ;;
+      2) run_menu_action '读取节点' manage_nodes_menu ;;
+      3) run_menu_action '查看与分享' share_node_menu ;;
+      4) run_menu_action '查看状态与日志' show_status_and_logs; pause_to_menu ;;
+      5) maintenance_menu ;;
+      0) return 0 ;;
+      *) sb_warn '无效选项，请按菜单输入编号。' ;;
+    esac
+  done
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  configure_menu_colors
+  check_root
+  require_service_manager || exit 1
+  check_deps
+  with_sb_lock prepare_sb_menu || exit 1
+  main_menu
+fi

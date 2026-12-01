@@ -10,7 +10,15 @@ SCRIPT_DIR=
 OFFLINE=false
 MENU_COLOR=false
 
-fail() { printf '错误：%s\n' "$*" >&2; return 1; }
+menu_diagnostic() {
+    local color=$1 label=$2
+    shift 2
+    if [[ -t 2 ]]; then menu_text "$color" "$label"; else printf '%s' "$label"; fi >&2
+    printf '%s\n' "$*" >&2
+}
+menu_error() { menu_diagnostic 31 '错误：' "$@"; }
+fail() { menu_error "$@"; return 1; }
+menu_warn() { menu_diagnostic 33 '警告：' "$@"; }
 
 terminal_has_color() {
     local colors
@@ -55,9 +63,7 @@ menu_rule() {
     printf '\n'
 }
 
-require_root() {
-    [[ $EUID -eq 0 ]] || fail '此操作需要 root 权限，请用 root 重新打开工具箱。'
-}
+require_root() { [[ $EUID -eq 0 ]] || fail '此操作需要 root 权限。'; }
 
 read_choice() {
     IFS= read -r -p "$1" "$2" || return 1
@@ -69,7 +75,7 @@ confirm() {
     read_choice "$1 [y/N] " answer && [[ $answer == [yY] ]]
 }
 
-pause() { local ignored; read_choice '按回车返回菜单… ' ignored; }
+pause() { local ignored; printf '\n'; read_choice '按回车返回… ' ignored; }
 
 read_platform() {
     local ID= PRETTY_NAME= machine
@@ -314,9 +320,23 @@ show_status() {
 # 一次性功能直接执行。需要固定快捷命令的组件先校验并安装管理脚本。
 dispatch() (
     local file=$1 shortcut=${2:-} source= tmp= rc=0
-    local target="$BIN_DIR/$shortcut"
+    local target="$BIN_DIR/$shortcut" version
     if [[ -n $SCRIPT_DIR && -f $SCRIPT_DIR/$file ]]; then source=$SCRIPT_DIR/$file; fi
-    if [[ -n $shortcut ]] && has_shortcut "$shortcut"; then
+    case $shortcut in
+        sb) export VT_SB_FROM_TOOLBOX=1 VT_SB_OFFLINE="$OFFLINE" ;;
+        snell)
+            export VT_SNELL_FROM_TOOLBOX=1 VT_SNELL_OFFLINE="$OFFLINE"
+            if [[ $OFFLINE == true && -f ${source:-$target} ]]; then
+                if ! version=$(script_version "${source:-$target}" SCRIPT_VERSION) || version_is_older "$version" 1.1.0; then
+                    fail 'Snell 本地模式需要 v1.1.0 或以上的管理脚本，请将新版 snell.sh 上传到 vt.sh 同目录。'
+                    return 1
+                fi
+            fi ;;
+    esac
+    if [[ $OFFLINE == true && ( $shortcut == sb || $shortcut == snell ) && -n $source ]] && has_shortcut "$shortcut"; then
+        validate_script_file "$source" SCRIPT_VERSION || { fail "${file} 校验失败。"; return 1; }
+        bash "$source" || rc=$?
+    elif [[ -n $shortcut ]] && has_shortcut "$shortcut"; then
         if [[ $shortcut == fw-intranet && -n $SCRIPT_DIR && $SCRIPT_DIR != "$BIN_DIR" ]]; then
             # 已有快捷命令仍可发现上传到工具箱目录的 Realm 安装包。
             cd -- "$SCRIPT_DIR" || return 1
@@ -343,7 +363,7 @@ dispatch() (
         validate_script_file "$source" "$key" || { fail "${file} 校验失败。"; return 1; }
         bash "$source" || rc=$?
     fi
-    if (( rc != 0 )); then printf '%s 退出，退出码 %s。\n' "$file" "$rc" >&2; fi
+    if (( rc != 0 )); then menu_error "$file 未完成（退出码 $rc）。"; fi
     return "$rc"
 )
 
@@ -372,17 +392,49 @@ show_component_option() {
     menu_option "$number" "$text" "$tone"
 }
 
+show_proxy_option() {
+    local number=$1 label=$2 shortcut=$3 state tone unit supervisor
+    if ! component_installed "$shortcut"; then
+        state=未安装
+        if [[ $OFFLINE == true ]] && first_install_needs_online "$shortcut"; then
+            state='首次安装需联网'
+        fi
+    elif [[ $OS_ID == alpine && $shortcut == sb ]]; then
+        if ! has_openrc || ! command -v pgrep >/dev/null; then
+            state='状态未知'
+        elif rc-service sing-box status >/dev/null 2>&1 &&
+            read -r supervisor 2>/dev/null < /run/sing-box.pid &&
+            [[ $supervisor =~ ^[1-9][0-9]*$ ]] &&
+            pgrep -P "$supervisor" -f -x "$BIN_DIR/sing-box run -c /usr/local/etc/sing-box/config.json" >/dev/null; then
+            state=运行中
+        else
+            state=已停止
+        fi
+    else
+        unit=sing-box
+        if [[ $shortcut == snell ]]; then unit='snell@*.service'; fi
+        state=$(service_status "$unit")
+        if [[ $state == 状态未知* ]]; then state='状态未知'; fi
+    fi
+    case $state in
+        运行中) tone=32 ;;
+        已停止*失败*) tone=31 ;;
+        *) tone=33 ;;
+    esac
+    menu_option "$number" "$(printf '%-9s ' "$label"; menu_text "$tone" "$state")"
+}
+
 open_component() {
-    local shortcut=$1 label=$2
+    local shortcut=$1 label=${2# }
     require_root || return 1
     require_service_manager || return 1
     if ! component_installed "$shortcut"; then
         if [[ $OFFLINE == true ]] && first_install_needs_online "$shortcut"; then
-            fail "${label# }的首次安装目前需要在线获取发布包。"; return 1
+            fail "$label 的首次安装需要在线获取发布包。"; return 1
         fi
-        confirm "安装并打开${label}？" || return 0
+        confirm "安装并打开 $label？" || return 0
     elif ! has_shortcut "$shortcut"; then
-        confirm "安装管理入口并打开${label}？" || return 0
+        confirm "安装管理入口并打开 $label？" || return 0
     fi
     dispatch "$shortcut.sh" "$shortcut"
 }
@@ -433,8 +485,8 @@ show_submenu() {
         2)
             menu_heading '代理服务'
             menu_rule
-            show_component_option 1 ' sing-box' sb
-            if [[ $OS_ID != alpine ]]; then show_component_option 2 ' Snell' snell; fi ;;
+            show_proxy_option 1 sing-box sb
+            if [[ $OS_ID != alpine ]]; then show_proxy_option 2 Snell snell; fi ;;
         3)
             menu_heading '端口转发'
             menu_rule
@@ -470,7 +522,7 @@ submenu() {
     local section=$1 choice
     while true; do
         show_submenu "$section"
-        read_choice '请选择编号：' choice || return 0
+        read_choice '请选择编号： ' choice || return 0
         case $section:$choice in
             *:0) return 0 ;;
             1:1)
@@ -480,7 +532,7 @@ submenu() {
             1:2) run_task init-intranet.sh '开始内网版初始化？将更新系统软件包并进入系统配置'; pause ;;
             2:1) open_component sb ' sing-box' || pause ;;
             2:2)
-                if [[ $OS_ID == alpine ]]; then printf '无效选项，请按菜单输入编号。\n'
+                if [[ $OS_ID == alpine ]]; then menu_warn '无效选项，请按菜单输入编号。'
                 else open_component snell ' Snell' || pause; fi ;;
             3:1) open_component fw '公网 Realm 转发' || pause ;;
             3:2) open_component fw-intranet '内网 Realm 转发' || pause ;;
@@ -491,24 +543,23 @@ submenu() {
             9:2) update_self; pause ;;
             9:3) uninstall_self; pause ;;
             9:4) install_self; pause ;;
-            *) printf '无效选项，请按菜单输入编号。\n' ;;
+            *) menu_warn '无效选项，请按菜单输入编号。' ;;
         esac
     done
 }
 
 main_menu() {
     local choice
-    if terminal_has_color; then MENU_COLOR=true; else MENU_COLOR=false; fi
     while true; do
         show_menu
-        read_choice '请选择编号：' choice || return 0
+        read_choice '请选择编号： ' choice || return 0
         case $choice in
             0) return 0 ;;
             2) submenu "$choice" ;;
             1|3|4|5|9)
-                if [[ $OS_ID == alpine ]]; then printf '无效选项，请按菜单输入编号。\n'
+                if [[ $OS_ID == alpine ]]; then menu_warn '无效选项，请按菜单输入编号。'
                 else submenu "$choice"; fi ;;
-            *) printf '无效选项，请按菜单输入编号。\n' ;;
+            *) menu_warn '无效选项，请按菜单输入编号。' ;;
         esac
     done
 }
@@ -524,6 +575,7 @@ HELP
 }
 
 main() {
+    if terminal_has_color; then MENU_COLOR=true; else MENU_COLOR=false; fi
     if (( $# > 1 )); then fail '参数过多，请使用 --help 查看用法。'; return 2; fi
     case ${1:-} in
         --help|-h) show_help; return 0 ;;
