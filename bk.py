@@ -1808,7 +1808,7 @@ def cmd_install(a):
         if not sys.stdin.isatty():
             die("用法：bk install <本机名称> <总服务器地址:SSH端口>")
         if not a.name:
-            print("  1. 新机器\n  2. 接替一台已有的机器（换机器或重装后，接回它在总服务器上的备份）")
+            print("  1. 新机器\n  2. 迁移新机器")
             kind = ask("请选择（回车为 1，0 返回）：")
             if kind is None or kind == "0":
                 return
