@@ -1954,7 +1954,7 @@ def cmd_uninstall(a):
             os.remove(f)
     success("bk 已卸载" + (f"，并移除 {'、'.join(pkgs)}" if pkgs else ""))
     if befores:
-        warn(f"恢复前的数据保留在 {'、'.join(befores)}，确认不需要后手动删除")
+        warn(f"中断的恢复留下了原数据 {'、'.join(befores)}，确认不需要后手动删除")
     if c.get("name"):
         print(f"总服务器上的备份保留；不再需要时在总服务器运行：bk-server remove {c['name']} --purge")
 
