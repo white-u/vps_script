@@ -322,13 +322,38 @@ def restic_stream(c, args, label):
 def restic_restore(c, args):
     rc, _, err = restic_stream(c, args, "正在取回")
     if rc != 0:
-        die((err.strip().splitlines() or ["restic 恢复失败"])[-1])
+        die(friendly(err, "restic 恢复失败"))
+
+
+FRIENDLY = [
+    (r"Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED",
+     "总服务器的指纹变了（可能重装过）。确认无误后重新运行 bk install 更新指纹"),
+    (r"Permission denied \(publickey\)", "总服务器拒绝了本机密钥，确认已在总服务器接入这台机器"),
+    (r"Connection refused|Connection timed out|No route to host|Could not resolve hostname|"
+     r"Network is unreachable|ssh: connect to host",
+     "连不上总服务器，检查网络、地址和端口"),
+    (r"wrong password|no key found", "恢复密码不对"),
+    (r"no space left on device", "磁盘空间不足"),
+    (r"repository is already locked", "仓库正被其他操作占用，稍后重试"),
+    (r"unable to open config file|Is there a repository at the following location",
+     "总服务器上没有本机的备份仓库，在菜单里选“连接总服务器”"),
+]
+
+
+def friendly(err, fallback):
+    """把 restic / ssh 的常见报错换成中文说明，附上原文最后一行便于排查。"""
+    lines = [x for x in (err or "").strip().splitlines() if x.strip()]
+    last = lines[-1].strip()[:160] if lines else ""
+    for pattern, text in FRIENDLY:
+        if re.search(pattern, err or "", re.I):
+            return f"{text}（{last}）" if last else text
+    return last or fallback
 
 
 def restic_ok(c, args):
     r = restic(c, args, check=False, capture_output=True)
     if r.returncode != 0:
-        die((r.stderr.strip().splitlines() or ["restic 失败"])[-1])
+        die(friendly(r.stderr, "restic 失败"))
     return r.stdout
 
 
@@ -792,7 +817,7 @@ def checklist(app, chosen, interactive):
         selectable = [it for it in items if not it.get("unsupported")]
         for i, it in enumerate(selectable, 1):
             mark = "x" if it["key"] in chosen else " "
-            desc = short_paths(it["paths"]) if it["paths"] else "（从数据库副本中裁剪）"
+            desc = short_paths(it["paths"]) if it["paths"] else "（数据库中的一部分）"
             print(f"  {i:>2} [{mark}] {it['label']}  {desc}  {fmt_size(sizes[it['key']]) if it['paths'] else ''}")
         for it in items:
             if it.get("unsupported"):
@@ -860,7 +885,7 @@ def cmd_add(a):
                 save(SEL, sel)
         success(f"已加入 {p}（{fmt_size(size_of([p]))}）")
         return
-    apps = discover()
+    apps = getattr(a, "apps", None) or discover()
     app = apps.get(a.target)
     if not app:
         die(f"没有找到应用 {a.target}，运行 bk scan 查看")
@@ -1145,7 +1170,7 @@ def backup(c, plan, sel):
     if rc == 3:
         warnings.append("部分文件读取失败，其余已备份")
     elif rc != 0 or not summary:
-        raise RuntimeError((err.strip().splitlines() or ["restic 备份失败"])[-1])
+        raise RuntimeError(friendly(err, "restic 备份失败"))
     forget = ["forget", "--host", c["name"], "--tag", "bk"] + KEEP
     if dt.date.today().weekday() == 6:
         forget.append("--prune")
@@ -1249,7 +1274,22 @@ def cmd_restore(a):
 
 def restore_files(c, snap, path):
     if path is None and sys.stdin.isatty():
-        path = input("要恢复的路径（回车为全部）：").strip() or None
+        meta = snapshot_meta(c, snap) or {"apps": {}}
+        paths = []
+        for entry in meta["apps"].values():
+            for it in entry["app"]["items"]:
+                if it["key"] in entry["keys"]:
+                    paths += [p for p in it["paths"] if p not in paths]
+        print(f"  {color('36', ' 1.')} 全部")
+        for i, p in enumerate(paths, 2):
+            print(f"  {color('36', f'{i:>2}.')} {p}")
+        v = ask("选择要恢复的内容，或输入路径（回车为全部，0 返回）：")
+        if v is None or v == "0":
+            return
+        if v.isdigit() and 2 <= int(v) <= len(paths) + 1:
+            path = paths[int(v) - 2]
+        elif v and v != "1":
+            path = v
     stamp = dt.datetime.fromtimestamp(snap["ts"], ZoneInfo(c["tz"])).strftime("%Y%m%d-%H%M")
     target = f"/root/bk-restore-{stamp}"
     args = ["restore", snap["id"], "--target", target]
@@ -1534,9 +1574,13 @@ def cmd_install(a):
         env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
         apt = ["apt-get", "install", "-y", "restic", "openssh-client"]
         print("正在安装 restic……")
-        if run(apt, check=False, env=env).returncode != 0:
-            run(["apt-get", "update"], env=env)
-            run(apt, env=env)
+        r = run(apt, check=False, env=env, capture_output=True)
+        if r.returncode != 0:  # 软件源索引过旧时先更新再装
+            run(["apt-get", "update", "-qq"], check=False, env=env, capture_output=True)
+            r = run(apt, check=False, env=env, capture_output=True)
+        if r.returncode != 0:
+            print("\n".join((r.stdout + r.stderr).strip().splitlines()[-8:]), file=sys.stderr)
+            die("安装 restic 失败，检查 APT 软件源后重试")
     os.makedirs(CONF_DIR, mode=0o700, exist_ok=True)
     os.makedirs(CACHE, mode=0o700, exist_ok=True)
     src = os.path.realpath(sys.argv[0])
@@ -1559,12 +1603,20 @@ def cmd_install(a):
     print(f"总服务器指纹：{fp[1] if len(fp) > 1 else '未知'}")
     with open(f"{KEY}.pub") as f:
         pub = f.read().strip()
-    print(f"\n在总服务器上运行：\n\n  bk-server add {a.name} {pub}\n")
-    if sys.stdin.isatty():
-        input("运行后按回车继续：")
-        cmd_connect(a)
-    else:
+    print(f"\n在总服务器上运行（或在总服务器的 bk-server 菜单里选“接入机器”粘贴这一行）：\n\n"
+          f"  bk-server add {a.name} {pub}\n")
+    if not sys.stdin.isatty():
         print("然后在本机运行：bk connect")
+        return
+    while True:
+        v = ask("运行后按回车继续（0 稍后再连）：")
+        if v is None or v == "0":
+            print("之后在 bk 菜单里选“连接总服务器”继续")
+            return
+        if sftp(c, ["ls /schedule.json"]).returncode == 0:
+            break
+        warn("总服务器还没有接入这台机器，确认上面那一行已运行成功")
+    cmd_connect(a)
 
 
 def cmd_connect(a):
@@ -1575,7 +1627,7 @@ def cmd_connect(a):
     print("正在连接总服务器……")
     r = sftp(c, [f"get /schedule.json {local}"])
     if r.returncode != 0:
-        die("总服务器拒绝连接，确认已在总服务器运行 bk-server add")
+        die(friendly(r.stderr, "总服务器拒绝连接，确认已在总服务器接入这台机器"))
     sch = load(local, {})
     os.remove(local)
     c["time"], c["tz"] = sch.get("time", c["time"]), sch.get("tz", c["tz"])
@@ -1823,28 +1875,31 @@ def confirm(prompt, default=False):
 
 
 def menu_content():
-    """列出全部应用和路径，选一个调整；也可输入路径加入。"""
-    apps, sel = discover(), selection()
+    """列出全部应用和路径，选一个调整；可连续调整，按 0 返回。"""
+    print("正在扫描本机应用……")
+    apps = discover()
     st = load(STATE, {})
     st["notified"] = sorted(set(st.get("notified", [])) | set(apps))
     save(STATE, st)
-    heading("备份内容")
-    rows = []
-    for aid in sorted(set(apps) | set(sel["apps"])):
-        state = color("32", "已备份") if aid in sel["apps"] else "未备份"
-        where = apps[aid]["where"] if aid in apps else "本机已找不到"
-        rows.append((aid, f"{aid:<16}{state}  {where}"))
-    rows += [(p, f"{p}  {color('32', '已备份')}（路径）") for p in sel["paths"]]
-    v = pick(rows, "选择编号调整，或输入要备份的路径")
-    if not v:
-        return
-    if v in sel["paths"] or (v in sel["apps"] and v not in apps):
-        if confirm(f"不再备份 {v}？"):
-            call(cmd_remove, target=v)
-    elif v.startswith("/") or v in apps:
-        call(cmd_add, target=v, yes=False)
-    else:
-        warn("无效选项，请按菜单输入编号。")
+    while True:
+        sel = selection()
+        heading("备份内容")
+        rows = []
+        for aid in sorted(set(apps) | set(sel["apps"])):
+            state = color("32", "已备份") if aid in sel["apps"] else "未备份"
+            where = apps[aid]["where"] if aid in apps else "本机已找不到"
+            rows.append((aid, f"{aid:<16}{state}  {where}"))
+        rows += [(p, f"{p}  {color('32', '已备份')}（路径）") for p in sel["paths"]]
+        v = pick(rows, "选择编号调整，或输入要备份的路径")
+        if not v:
+            return
+        if v in sel["paths"] or (v in sel["apps"] and v not in apps):
+            if confirm(f"不再备份 {v}？"):
+                menu_action("不再备份", lambda: call(cmd_remove, target=v))
+        elif v.startswith("/") or v in apps:
+            menu_action("加入备份", lambda: call(cmd_add, target=v, yes=False, apps=apps))
+        else:
+            warn("无效选项，请按菜单输入编号。")
 
 
 def backup_running():
@@ -1931,7 +1986,7 @@ def menu():
             print(f"总服务器 {c['host']}:{c['port']} · 每天 {c['time']}（{c['tz']}）")
             sel = load(SEL, {})
             names = list(sel.get("apps", {})) + sel.get("paths", [])
-            line = f"备份内容 {'、'.join(names) if names else color('33', '未选择')}"
+            line = f"备份内容 {'、'.join(names) if names else color('33', '未选择，先选 1 选择备份内容')}"
             last = load(STATE, {}).get("last")
             if last:
                 res = {"ok": ("成功", "32"), "fail": (f"失败：{last.get('error')}", "31"),
@@ -1970,7 +2025,8 @@ def menu():
                 return
             continue
         menu_action(text, fn)
-        pause()
+        if fn is not menu_content:  # 备份内容自带列表，返回时不再停顿
+            pause()
 
 
 def main():
