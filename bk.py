@@ -8,8 +8,10 @@ import argparse
 import datetime as dt
 import fcntl
 import getpass
+import grp
 import json
 import os
+import pwd
 import re
 import secrets
 import shlex
@@ -1260,7 +1262,10 @@ def prepare_stage(plan, sel):
     os.makedirs(f"{STAGE}/meta", mode=0o700)
     for db, drop in plan["dbs"].items():
         dump_db(db, stage_db(db), drop)
-    meta = {"version": VERSION, "time": int(time.time()), "apps": {}}
+    # 记下用户和组的名称：换机器恢复时数字 ID 可能不同，按名称换算
+    meta = {"version": VERSION, "time": int(time.time()), "apps": {},
+            "owners": {"users": {str(u.pw_uid): u.pw_name for u in pwd.getpwall()},
+                       "groups": {str(g.gr_gid): g.gr_name for g in grp.getgrall()}}}
     for aid, x in plan["apps"].items():
         meta["apps"][aid] = {"app": x["app"], "keys": x["keys"],
                              "dbs": [d for d in plan["dbs"] if any(
@@ -1420,7 +1425,32 @@ def cmd_restore(a):
     return restore_app(c, snap, a.app, a.yes)
 
 
+def remap_owners(root, meta):
+    """restic 按数字 ID 还原属主；按备份机器上的用户名和组名换成本机的 ID（旧备份没有记录则不变）。"""
+    owners = (meta or {}).get("owners")
+    if not owners:
+        return
+
+    def local(table, kind, old):
+        name = table.get(str(old))
+        try:
+            return (pwd.getpwnam(name).pw_uid if kind == "u" else grp.getgrnam(name).gr_gid) if name else old
+        except KeyError:
+            return old  # 本机没有这个用户或组，保持原样
+    cache = {}
+    for dirpath, dirs, files in os.walk(root):
+        for n in dirs + files:
+            fp = os.path.join(dirpath, n)
+            st = os.lstat(fp)
+            key = (st.st_uid, st.st_gid)
+            if key not in cache:
+                cache[key] = (local(owners["users"], "u", st.st_uid), local(owners["groups"], "g", st.st_gid))
+            if cache[key] != key:
+                os.lchown(fp, *cache[key])
+
+
 def restore_files(c, snap, path):
+    meta = None
     if path is None and sys.stdin.isatty():
         meta = snapshot_meta(c, snap) or {"apps": {}}
         paths = []
@@ -1446,6 +1476,7 @@ def restore_files(c, snap, path):
         # 数据库备份的是导出副本，存放在 stage/db 下，一并取回
         args += ["--include", restic_pattern(path), "--include", restic_pattern(stage_db(path))]
     restic_restore(c, args)
+    remap_owners(target, meta or snapshot_meta(c, snap))
     staged = target + STAGE
     if os.path.isdir(f"{staged}/db"):
         for dirpath, _, names in os.walk(f"{staged}/db"):
@@ -1600,6 +1631,7 @@ def restore_app(c, snap, aid, yes, meta=None):
     for p in paths + [stage_db(d) for d in dbs]:
         args += ["--include", restic_pattern(p)]
     restic_restore(c, args)
+    remap_owners(tmp, meta)
     # 先放目录和文件，再放数据库副本（数据库可能在目录里面）
     sources = [(tmp + p, p) for p in paths if p not in dbs] + [(tmp + stage_db(d), d) for d in dbs]
     targets = [p for p in paths if p not in dbs] + dbs
