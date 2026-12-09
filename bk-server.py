@@ -265,6 +265,17 @@ def cmd_add(a):
         h = hosts()
         user = user_of(name)
         home = os.path.join(c["root"], name)
+        keyfile = os.path.join(KEY_DIR, user)
+        try:
+            with open(keyfile) as f:
+                old_key = f.read().split(None, 1)[1].strip()  # 去掉开头的 restrict
+        except (OSError, IndexError):
+            old_key = ""
+        if name in h and old_key and old_key.split()[:2] != key.split()[:2] and not a.replace:
+            msg = (f"{name} 已被另一台机器使用。替换后原机器无法再备份，并会接管它的备份，"
+                   "只在同一台机器重装时这样做")
+            if not sys.stdin.isatty() or ask(f"{msg}。替换？[y/N] ") not in ("y", "Y"):
+                die(f"{msg}；换一个名称接入，或确认后加 --replace")
         try:
             pwd.getpwnam(user)
         except KeyError:
@@ -282,7 +293,6 @@ def cmd_add(a):
             os.chmod(p, 0o700)
         os.makedirs(KEY_DIR, exist_ok=True)
         os.chmod(KEY_DIR, 0o755)
-        keyfile = os.path.join(KEY_DIR, user)
         with open(f"{keyfile}.tmp", "w") as f:
             f.write(f"restrict {key}\n")
         os.chmod(f"{keyfile}.tmp", 0o644)
@@ -383,6 +393,12 @@ def cmd_check(a):
                 if label and label != info.get("label"):
                     info["label"] = label  # 显示名称随回执同步
                     save(HOSTS, h)
+                if r.get("status") == "info":  # 修改时间或名称：只同步，不通知
+                    if re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(r.get("time") or "")):
+                        info["time"] = r["time"]
+                        save(HOSTS, h)
+                    os.remove(p)
+                    continue
                 if notify(receipt_text(display(name, info), r)) or not c["token"]:
                     os.remove(p)
                     s["last"] = {k: r.get(k) for k in ("start", "end", "status", "error", "added",
@@ -400,6 +416,18 @@ def cmd_check(a):
                 if s.get("overdue_for") != due:
                     if notify(f"⚠️ {display(name, info)} 未收到备份（计划 {fmt_time(due)}）"):
                         s["overdue_for"] = due
+        local = dt.datetime.fromtimestamp(now, tz())
+        today = local.strftime("%Y-%m-%d")
+        week = local.strftime("%G-W%V")
+        # 每周一 09:00 后发汇总（按配置的时区，不依赖 cron 的时区支持）
+        if h and local.weekday() == 0 and local.hour >= 9 and st.get("summary_week") != week:
+            if notify(status_text()):
+                st["summary_week"] = week
+        usage = shutil.disk_usage(c["root"])
+        if usage.used / usage.total > 0.9 and st.get("disk_warned") != today:
+            if notify(f"⚠️ 备份总服务器磁盘已用 {usage.used / usage.total:.0%}，"
+                      f"剩余 {fmt_size(usage.free)}"):
+                st["disk_warned"] = today
         save(STATE, st)
 
 
@@ -489,10 +517,10 @@ def cmd_install(a):
     save(CONF, c)
     os.makedirs(os.path.dirname(STATE), exist_ok=True)
     with open(CRON, "w") as f:
-        f.write("# bk-server：检查回执与每周汇总\n"
-                f"CRON_TZ={c['tz']}\n"
-                f"*/5 * * * * root {BIN} check >/dev/null 2>>/var/log/bk-server.log\n"
-                f"0 9 * * 1 root {BIN} summary >/dev/null 2>>/var/log/bk-server.log\n")
+        f.write("# bk-server：检查回执，并按时发送每周汇总和磁盘提醒\n"
+                f"*/5 * * * * root {BIN} check >/dev/null 2>>/var/log/bk-server.log\n")
+    for name, info in hosts().items():  # 时区可能已修改，同步给各机器
+        write_schedule(name, info["time"])
     ensure_sshd()
     success(f"bk-server 已安装，存放目录 {c['root']}，时区 {c['tz']}")
     if c["token"]:
@@ -634,7 +662,7 @@ def menu_add():
         if not key:
             return
         tokens += key.split()
-    call(cmd_add, name=tokens[0], key=tokens[1:])
+    call(cmd_add, name=tokens[0], key=tokens[1:], replace=False)
 
 
 def menu_remove():
@@ -714,6 +742,7 @@ def main():
     s = sub.add_parser("add", help="接入机器")
     s.add_argument("name")
     s.add_argument("key", nargs="+")
+    s.add_argument("--replace", action="store_true", help="同名机器已存在时替换公钥（整机重装）")
     s.set_defaults(fn=cmd_add)
     s = sub.add_parser("remove", help="移除机器")
     s.add_argument("name")

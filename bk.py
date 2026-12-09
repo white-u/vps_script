@@ -104,7 +104,12 @@ def success(msg):
     print(f"{tag}{msg}")
 
 
+LAST_ERROR = ""
+
+
 def die(msg, code=1):
+    global LAST_ERROR
+    LAST_ERROR = str(msg)
     error(msg)
     sys.exit(code)
 
@@ -963,6 +968,13 @@ def send_receipt(c, r):
     return res.returncode == 0
 
 
+def send_info(c):
+    """把备份时间和显示名称立即告诉总服务器，不产生通知。"""
+    if os.path.exists(PASS) and not send_receipt(c, {"status": "info", "start": int(time.time()), "name": c["name"],
+                                                       "label": c.get("label", c["name"]), "time": c["time"]}):
+        warn("暂时无法通知总服务器，下次备份时同步")
+
+
 def cmd_run(a):
     need_root()
     c = conf()
@@ -996,7 +1008,7 @@ def cmd_run(a):
                     save(SEL, fresh)
         except SystemExit:
             if a.auto:
-                r.update(status="fail", error="脚本退出", end=int(time.time()))
+                r.update(status="fail", error=LAST_ERROR or "脚本退出", end=int(time.time()))
             else:
                 raise
         except Exception as e:  # noqa: BLE001 失败也要发回执
@@ -1055,6 +1067,8 @@ def write_lists(plan):
 def backup(c, plan, sel):
     prepare_stage(plan, sel)
     inc, exc = write_lists(plan)
+    # 只有本机使用这个仓库，且已持有本机锁：清掉异常中断留下的仓库锁
+    restic(c, ["unlock", "--quiet"], check=False, capture_output=True)
     res = restic(c, ["backup", "--files-from-verbatim", inc, "--exclude-file", exc, "--host", c["name"],
                      "--tag", "bk", "--json", "--quiet"], check=False, capture_output=True)
     summary = {}
@@ -1076,6 +1090,10 @@ def backup(c, plan, sel):
     fr = restic(c, forget + ["--quiet"], check=False, capture_output=True)
     if fr.returncode != 0:
         warnings.append("清理旧备份失败：" + (fr.stderr.strip().splitlines() or [""])[-1])
+    if dt.date.today().weekday() == 6:  # 每周检查一次仓库结构是否完好
+        ck = restic(c, ["check", "--quiet"], check=False, capture_output=True)
+        if ck.returncode != 0:
+            warnings.append("仓库检查发现问题：" + (ck.stderr.strip().splitlines() or ["请运行 restic check 查看"])[-1])
     return {"status": "ok", "end": int(time.time()), "added": summary.get("data_added", 0),
             "files": summary.get("total_files_processed", 0), "bytes": summary.get("total_bytes_processed", 0),
             "snapshot": summary.get("snapshot_id", "")[:8], "warnings": warnings}
@@ -1167,8 +1185,23 @@ def restore_files(c, snap, path):
     target = f"/root/bk-restore-{stamp}"
     args = ["restore", snap["id"], "--target", target]
     if path:
-        args += ["--include", path]
+        path = os.path.realpath(path)
+        # 数据库备份的是导出副本，存放在 stage/db 下，一并取回
+        args += ["--include", path, "--include", stage_db(path)]
     restic_ok(c, args)
+    staged = target + STAGE
+    if os.path.isdir(f"{staged}/db"):
+        for dirpath, _, names in os.walk(f"{staged}/db"):
+            for n in names:
+                src = os.path.join(dirpath, n)
+                dst = target + "/" + os.path.relpath(src, f"{staged}/db")
+                move(src, dst)
+    if os.path.isdir(f"{staged}/meta"):
+        move(f"{staged}/meta", f"{target}/bk-meta")
+    shutil.rmtree(target + CACHE, ignore_errors=True)
+    if not os.path.isdir(target) or not os.listdir(target):
+        shutil.rmtree(target, ignore_errors=True)
+        die(f"这份备份里没有 {path}" if path else "这份备份是空的")
     success(f"已恢复到 {target}")
 
 
@@ -1248,11 +1281,36 @@ def move(src, dst):
     shutil.move(src, dst)
 
 
-def restore_app(c, snap, aid, yes):
+def snapshot_meta(c, snap):
     r = restic(c, ["dump", snap["id"], f"{STAGE}/meta/selection.json"], check=False, capture_output=True)
-    if r.returncode != 0:
+    try:
+        return json.loads(r.stdout) if r.returncode == 0 else None
+    except json.JSONDecodeError:
+        return None
+
+
+def recover_selection(c):
+    """新机器接回已有仓库时，按最近一次备份恢复选择记录，每天继续备份同样的内容。"""
+    if os.path.exists(SEL):
+        return
+    snaps = snapshots(c)
+    meta = snapshot_meta(c, snaps[0]) if snaps else None
+    if not meta:
+        return
+    sel = {"apps": {}, "paths": [], "ignored": []}
+    for aid, entry in meta["apps"].items():
+        if aid == "paths":
+            sel["paths"] = [p for it in entry["app"]["items"] for p in it["paths"]]
+        else:
+            sel["apps"][aid] = {"keys": entry["keys"], "app": entry["app"]}
+    save(SEL, sel)
+    print(f"已按 {fmt_time(snaps[0]['ts'], c)} 的备份恢复选择：{'、'.join(sel['apps']) or '仅路径'}")
+
+
+def restore_app(c, snap, aid, yes):
+    meta = snapshot_meta(c, snap)
+    if not meta:
         die("这份备份里没有应用信息")
-    meta = json.loads(r.stdout)
     entry = meta["apps"].get(aid)
     if not entry:
         die(f"这份备份里没有 {aid}，包含：{'、'.join(meta['apps'])}")
@@ -1439,7 +1497,9 @@ def cmd_connect(a):
             f.write(pw.strip() + "\n")
         if restic(c, ["cat", "config"], check=False, capture_output=True).returncode != 0:
             os.remove(PASS)
-            die("恢复密码不对")
+            die(f"恢复密码不对。忘记密码时，只能在总服务器运行 bk-server remove {c['name']} --purge "
+                "删除旧备份后重新接入")
+        recover_selection(c)
     write_timer(c)
     success(f"已连接，每天 {c['time']}（{c['tz']}）备份")
 
@@ -1453,6 +1513,7 @@ def cmd_time(a):
     save(CONF, c)
     write_timer(c)
     success(f"已改为每天 {a.time}（{c['tz']}）")
+    send_info(c)
 
 
 def cmd_label(a):
@@ -1463,7 +1524,8 @@ def cmd_label(a):
         die("显示名称不能为空，最长 32 个字")
     c["label"] = label
     save(CONF, c)
-    success(f"显示名称已改为 {label}，下次备份后总服务器同步")
+    success(f"显示名称已改为 {label}")
+    send_info(c)
 
 
 def cmd_key(a):
@@ -1661,8 +1723,10 @@ def menu_remove():
 
 
 def menu_restore_app():
-    sel = selection()
-    rows = [(n, n) for n in sel["apps"]]
+    c = conf()
+    snaps = snapshots(c)
+    meta = snapshot_meta(c, snaps[0]) if snaps else None
+    rows = [(n, n) for n in (meta or {}).get("apps", {}) if n != "paths"]
     if not rows:
         print("还没有备份应用")
         return
