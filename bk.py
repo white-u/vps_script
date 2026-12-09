@@ -835,31 +835,49 @@ def short_paths(paths):
     return "、".join(names)
 
 
+def item_name(it):
+    """勾选列表里的简短名称：去掉说明和路径，如“核心数据：设置、节点…”显示为“核心数据”。"""
+    name = re.split(r"[：（(]", it["label"], maxsplit=1)[0]
+    return re.sub(r"\s*/\S*", "", name).strip() or "路径"
+
+
+def item_path(it, w=46):
+    paths = it["paths"] or list(it.get("tables") or {})  # 数据库中的部分内容显示所在的数据库
+    if not paths:
+        return ""
+    more = f" 等 {len(paths)} 个" if len(paths) > 1 else ""
+    return clip(paths[0], w - width(more)) + more
+
+
 def checklist(app, chosen, interactive):
     items = app["items"]
     sizes = {it["key"]: size_of(it["paths"]) for it in items}
     if not chosen:
         chosen = {it["key"] for it in items if it["default"] and not it.get("unsupported")
                   and not (it["key"].startswith("data") and sizes[it["key"]] > BIG)}
+    selectable = [it for it in items if not it.get("unsupported")]
+    nw = max(width(item_name(it)) for it in items) + 2
+    pw = min(max(width(item_path(it)) for it in items), 46) + 2
     while True:
-        print(f"\n{app['id']} 的内容：")
-        selectable = [it for it in items if not it.get("unsupported")]
+        heading(app["id"])
+        rule()
         for i, it in enumerate(selectable, 1):
             mark = "x" if it["key"] in chosen else " "
-            desc = short_paths(it["paths"]) if it["paths"] else "（数据库中的一部分）"
-            print(f"  {i:>2} [{mark}] {it['label']}  {desc}  {fmt_size(sizes[it['key']]) if it['paths'] else ''}")
+            size = fmt_size(sizes[it["key"]]) if it["paths"] else ""
+            option(i, f"[{mark}] {pad(item_name(it), nw)}{pad(item_path(it, pw - 2), pw)}{size}".rstrip())
         for it in items:
             if it.get("unsupported"):
-                print(f"      [-] {it['label']}  {short_paths(it['paths'])}")
-        if app.get("programs"):
-            print(f"      程序不备份：{short_paths(app['programs'])}")
+                print(f"      [-] {pad(item_name(it), nw)}{pad(item_path(it, pw - 2), pw)}暂不支持")
+        rule()
+        total = sum(sizes[k] for k in chosen if k in sizes)
+        print(f"已选 {len(chosen)} 项 · {fmt_size(total)}")
         if not interactive:
             break
-        ans = (input("输入编号切换勾选，回车确认（0 取消）：") or "").strip()
+        ans = ask("输入编号切换，回车保存，0 取消：")
+        if ans is None or ans == "0":
+            return None, 0
         if not ans:
             break
-        if ans == "0":
-            return None, 0
         for tok in re.split(r"[\s,，]+", ans):
             if tok.isdigit() and 1 <= int(tok) <= len(selectable):
                 it = selectable[int(tok) - 1]
@@ -870,8 +888,7 @@ def checklist(app, chosen, interactive):
                     chosen.add(it["key"])
                     if it.get("requires"):
                         chosen.add(it["requires"])
-    total = sum(sizes[k] for k in chosen if k in sizes)
-    return chosen, total
+    return chosen, sum(sizes[k] for k in chosen if k in sizes)
 
 
 def cmd_scan(a):
@@ -933,7 +950,7 @@ def cmd_add(a):
         if a.target in sel["ignored"]:
             sel["ignored"].remove(a.target)
         save(SEL, sel)
-    labels = [it["label"].split("：")[0] for it in app["items"] if it["key"] in chosen]
+    labels = [item_name(it) for it in app["items"] if it["key"] in chosen]
     success(f"已{'更新' if prev else '加入'} {a.target}：{'、'.join(labels)}，约 {fmt_size(total)}")
 
 
@@ -2074,75 +2091,99 @@ def menu_choose(title, options):
     return int(v) if v and v.isdigit() and 1 <= int(v) <= len(options) else None
 
 
+def kind_name(app):
+    return {"docker": "Docker", "systemd": "系统服务", "cron": "定时任务"}.get(app.get("kind"), "")
+
+
 def menu_content():
-    """分组列出已备份、未备份和已忽略的服务；可连续处理，按 0 返回。"""
+    """分组列出已备份、未备份和已忽略的服务；可多选，连续处理，按 0 返回。"""
     print("正在扫描本机服务……")
     apps = discover()
     mark_seen(apps)
     expanded = set()
+    sizes = {}  # 已备份内容的大小，按选择缓存，选择变了才重新计算
     while True:
         sel = selection()
         pend = refresh_pending(apps)
         missing = {x["name"] for x in pend if x["type"] == "missing"}
         gone = {x["name"]: x["detail"] for x in pend if x["type"] == "path"}
-        groups = []
+        total = 0
         rows = []
-        for aid in sorted(sel["apps"]):
+        for aid, entry in sorted(sel["apps"].items()):
+            app = apps.get(aid) or entry["app"]
+            key = (aid, tuple(entry["keys"]))
+            if key not in sizes:
+                sizes[key] = size_of([p for it in app["items"] if it["key"] in entry["keys"] for p in it["paths"]])
+            total += sizes[key]
+            head = f"{pad(aid, 16)}{pad(kind_name(app), 10)}"
             if aid in missing:
-                rows.append((("missing", aid), f"{pad(aid, 16)}" + color("33", "本机找不到")))
+                rows.append((("missing", aid), head + color("33", "本机找不到")))
             else:
-                rows.append((("app", aid), f"{pad(aid, 16)}"
-                             f"{apps[aid]['where'] if aid in apps else '本机找不到，已保留'}"))
+                rows.append((("app", aid), head + (app.get("where", "") if aid in apps else "本机找不到，已保留")))
             rows += [(("path", p, aid), "  " + color("33", f"{p} 不存在"))
                      for p, owner in sorted(gone.items()) if owner == aid]
         for p in sel["paths"]:
+            if ("path", p) not in sizes:
+                sizes[("path", p)] = size_of([p])
+            total += sizes[("path", p)]
             if p in gone:
                 rows.append((("path", p, ""), color("33", f"{p} 不存在")))
             else:
-                rows.append((("upath", p), p if os.path.lexists(p) else f"{p}  不存在，已保留"))
-        groups.append(("done", "已备份", "32", rows, []))
+                rows.append((("upath", p), f"{pad('', 16)}{pad('路径', 10)}{p}"
+                             + ("" if os.path.lexists(p) else "  不存在，已保留")))
         new = [aid for aid in sorted(apps) if aid not in sel["apps"] and aid not in sel["ignored"]]
-        groups.append(("new", "未备份", "33",
-                       [(("app", aid), f"{pad(aid, 16)}{apps[aid]['where']}") for aid in new],
-                       [(("ignore_all",), f"忽略这 {len(new)} 个服务")] if len(new) > 1 else []))
-        groups.append(("ignored", "已忽略", None,
-                       [(("app", aid), f"{pad(aid, 16)}{apps[aid]['where']}")
-                        for aid in sorted(sel["ignored"]) if aid in apps], []))
+        groups = [
+            ("done", f"已备份 · {len(sel['apps']) + len(sel['paths'])} · 约 {fmt_size(total)}", "32", rows),
+            ("new", f"未备份 · {len(new)}", "33",
+             [(("app", aid), f"{pad(aid, 16)}{pad(kind_name(apps[aid]), 10)}{apps[aid]['where']}") for aid in new]),
+            ("ignored", None, None,
+             [(("app", aid), f"{pad(aid, 16)}{pad(kind_name(apps[aid]), 10)}{apps[aid]['where']}")
+              for aid in sorted(sel["ignored"]) if aid in apps]),
+        ]
         heading("备份内容")
-        if not sel["apps"] and not sel["paths"]:
-            print(color("33", "还没选择备份内容，选一个服务勾选要备份的内容"))
         rule()
         choices = []
-        for gid, title, tone, items, extra in groups:
+        for gid, title, tone, items in groups:
             if not items:
                 continue
-            print(color(tone, f"{title} · {len(items)}"))
+            print(color(tone, title or f"已忽略 · {len(items)}"))
             if len(items) > FOLD and gid not in expanded:
                 items = items[:FOLD] + [(("expand", gid), f"显示全部 {len(items)} 个")]
-            for value, text in items + extra:
+            for value, text in items:
                 choices.append(value)
                 option(len(choices), text)
-        if not choices:
-            print("没有发现服务，可以直接输入要备份的路径")
+        if choices:
+            print()
+        choices.append(("add_path",))
+        option(len(choices), "添加其他路径")
+        if new:
+            choices.append(("ignore_all",))
+            option(len(choices), "忽略所有未备份的服务")
         print()
         option(0, "返回")
         print()
-        v = ask("选择编号处理，或输入要备份的路径：")
+        v = ask("选择服务编号，可多选（如 2 5）：")
         if v is None or v in ("", "0"):
             return
         if v.startswith("/"):
             menu_action("加入备份", lambda: call(cmd_add, target=v, yes=False))
             continue
-        if not (v.isdigit() and 1 <= int(v) <= len(choices)):
+        nums = re.split(r"[\s,，]+", v)
+        if not all(n.isdigit() and 1 <= int(n) <= len(choices) for n in nums):
             warn("无效选项，请按菜单输入编号。")
             continue
-        content_action(choices[int(v) - 1], apps, expanded)
+        for n in dict.fromkeys(nums):  # 去重并保持顺序
+            content_action(choices[int(n) - 1], apps, expanded)
 
 
 def content_action(value, apps, expanded):
     kind = value[0]
     if kind == "expand":
         expanded.add(value[1])
+    elif kind == "add_path":
+        p = ask("要备份的路径（0 返回）：")
+        if p and p != "0":
+            menu_action("加入备份", lambda: call(cmd_add, target=p, yes=False))
     elif kind == "ignore_all":
         sel = selection()
         new = [aid for aid in apps if aid not in sel["apps"] and aid not in sel["ignored"]]
