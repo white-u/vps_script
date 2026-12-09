@@ -1,7 +1,7 @@
 #!/bin/bash
 # VPS 工具箱的菜单、组件调度和入口维护。
 
-VT_VERSION="1.2.0"
+VT_VERSION="1.3.0"
 VT_COMMAND=vt
 BIN_DIR=/usr/local/bin
 VT_LOCK_FILE=/run/vt-maintenance.lock
@@ -230,8 +230,22 @@ with_vt_lock() {
 install_self() {
     local source=${BASH_SOURCE[0]}
     require_root || return 1
-    [[ -f $source ]] || { fail '请先将 vt.sh 保存到本地文件，再安装 vt 命令。'; return 1; }
+    if [[ ! -f $source ]]; then
+        # 通过 bash <(curl …) 运行时脚本来自管道，改为在线获取。
+        [[ $VT_COMMAND == vt && $OFFLINE == false ]] || { fail '请先将脚本保存到本地文件，再安装命令。'; return 1; }
+        source=
+    fi
     with_vt_lock install_script "$source" vt.sh "$BIN_DIR/$VT_COMMAND" VT_VERSION true
+}
+
+# 一键运行时自动安装或升级 vt 命令；从本地文件运行时保持原样。
+auto_install_self() {
+    local current
+    [[ $VT_COMMAND == vt && $OFFLINE == false && $EUID -eq 0 && ! -f ${BASH_SOURCE[0]} ]] || return 0
+    if current=$(read_vt_version "$BIN_DIR/vt" 2>/dev/null) && ! version_is_older "$current" "$VT_VERSION"; then
+        return 0
+    fi
+    install_self || menu_warn '未能安装 vt 命令，本次继续使用菜单。'
 }
 
 update_self() {
@@ -295,6 +309,7 @@ component_installed() {
         fw-intranet) [[ -x $BIN_DIR/realm-intranet ]] ;;
         pm) [[ -f $PM_CONFIG_DIR/config.json ]] ;;
         tb) [[ -f $TB_CONFIG_DIR/config.json ]] && has_shortcut tb ;;
+        bk) [[ -x $BIN_DIR/bk ]] ;;
         *) return 1 ;;
     esac
 }
@@ -405,11 +420,11 @@ pm_schedule_status() {
 
 show_status() {
     local component label unit state tone
-    local -a components=(sb snell fw pm tb)
+    local -a components=(sb snell fw pm tb bk)
     if [[ $VT_COMMAND == vt-intranet ]]; then
         components=(sb snell fw-intranet)
     elif [[ $OFFLINE == true ]]; then
-        components=(sb snell fw fw-intranet pm tb)
+        components=(sb snell fw fw-intranet pm tb bk)
     fi
     menu_heading '组件状态'
     menu_rule
@@ -421,8 +436,11 @@ show_status() {
             fw-intranet) label='内网 Realm'; unit=realm-intranet ;;
             pm) label='端口流量管理'; unit= ;;
             tb) label='每日流量调节'; unit= ;;
+            bk) label='本机备份'; unit= ;;
         esac
-        if [[ $component == pm || $component == tb ]]; then
+        if [[ $component == bk ]]; then
+            state=$(backup_status client)
+        elif [[ $component == pm || $component == tb ]]; then
             state=$(traffic_status "$component")
             if [[ $component == pm && $state == 已配置 ]]; then state=$(pm_schedule_status); fi
             if [[ $state == '缺少本地安装文件' ]]; then state='未配置'; fi
@@ -432,7 +450,7 @@ show_status() {
             state=$(service_status "$unit")
         fi
         case $state in
-            运行中|已配置*|定时任务已登记) tone=32 ;;
+            运行中|已配置*|定时任务已登记|已接入) tone=32 ;;
             状态未知*|Cron*|管理程序缺失|服务缺失|服务已屏蔽|未登记定时任务|需\ root*|启动中|停止中|重载中) tone=33 ;;
             已停止*失败*) tone=31 ;;
             *) tone= ;;
@@ -634,6 +652,81 @@ open_component() {
     dispatch "$shortcut.sh" "$shortcut"
 }
 
+backup_status() {
+    local state
+    if [[ $1 == server ]]; then
+        if [[ ! -x $BIN_DIR/bk-server ]]; then printf '未安装'
+        elif [[ ! -f /etc/cron.d/bk-server ]]; then printf '定时检查缺失'
+        else printf '已安装'; fi
+        return
+    fi
+    if [[ ! -x $BIN_DIR/bk ]]; then printf '未接入'; return; fi
+    if [[ $EUID != 0 ]]; then printf '需 root 查看'; return; fi
+    if [[ ! -f /etc/bk/password ]]; then printf '未连接总服务器'; return; fi
+    state=$(service_status bk.timer)
+    case $state in
+        运行中) printf '已接入' ;;
+        *) printf '定时备份%s' "$state" ;;
+    esac
+}
+
+show_backup_option() {
+    local number=$1 label=$2 role=$3 state tone
+    state=$(backup_status "$role")
+    case $state in
+        已接入|已安装) tone=32 ;;
+        *) tone=33 ;;
+    esac
+    menu_option "$number" "$(printf '%-9s ' "$label"; menu_text "$tone" "$state")"
+}
+
+# bk 与 bk-server 是 Python 脚本：首次安装时取同目录文件或在线下载，校验后交给脚本自身安装。
+fetch_python_script() {
+    local file=$1 target=$2 header
+    if [[ -n $SCRIPT_DIR && -f $SCRIPT_DIR/$file ]]; then
+        cp -- "$SCRIPT_DIR/$file" "$target" || { fail "无法读取 $file。"; return 1; }
+    elif [[ $OFFLINE == true ]]; then
+        fail "本地模式缺少 ${file}，请上传至 vt.sh 同目录。"; return 1
+    else
+        download_script "$file" "$target" || return 1
+    fi
+    IFS= read -r header < "$target" || header=
+    [[ $header == '#!/usr/bin/env python3' ]] && grep -Eq '^VERSION = "[0-9.]+"$' "$target" \
+        && python3 -c 'import ast, sys; ast.parse(open(sys.argv[1], encoding="utf-8").read())' "$target" \
+        || { fail "${file} 校验失败。"; return 1; }
+}
+
+open_backup() (
+    local role=$1 command=bk file=bk.py tmp name server rc=0
+    export VT_BK_FROM_TOOLBOX=1
+    if [[ $role == server ]]; then command=bk-server; file=bk-server.py; fi
+    require_root || return 1
+    has_systemd || { fail '备份需要正在运行的 systemd。'; return 1; }
+    command -v python3 >/dev/null || { fail '备份需要 Python 3，请用 root 运行 apt-get install -y python3 后重试。'; return 1; }
+    if [[ ! -x $BIN_DIR/$command ]]; then
+        if [[ $role == client ]]; then
+            read_choice '本机名称： ' name && [[ -n $name ]] || return 0
+            read_choice '总服务器地址:端口： ' server && [[ -n $server ]] || return 0
+        else
+            confirm '安装备份总服务器？将修改 sshd 配置' || return 0
+        fi
+        tmp=$(mktemp -d "${TMPDIR:-/tmp}/vt-bk.XXXXXX") || return 1
+        trap 'rm -rf -- "$tmp"' EXIT
+        fetch_python_script "$file" "$tmp/$file" || return 1
+        if [[ $role == client ]]; then
+            python3 "$tmp/$file" install "$name" "$server" || rc=$?
+        else
+            python3 "$tmp/$file" install || rc=$?
+        fi
+        if (( rc != 0 )) || [[ ! -x $BIN_DIR/$command ]]; then
+            menu_error "$file 未完成（退出码 $rc）。"; return 1
+        fi
+    fi
+    "$BIN_DIR/$command" || rc=$?
+    if (( rc != 0 )); then menu_error "$command 未完成（退出码 $rc）。"; fi
+    return "$rc"
+)
+
 run_task() {
     local file=$1 prompt=$2
     if [[ $file == init*.sh ]]; then
@@ -668,6 +761,7 @@ show_menu() {
             menu_option 3 '端口转发'
             menu_option 4 '流量管理'
             menu_option 5 '网络诊断'
+            menu_option 6 '备份'
         fi
         menu_option 9 '工具箱维护'
     fi
@@ -708,6 +802,11 @@ show_submenu() {
             menu_heading '网络诊断'
             menu_rule
             menu_option 1 '链路检测' ;;
+        6)
+            menu_heading '备份'
+            menu_rule
+            show_backup_option 1 本机备份 client
+            show_backup_option 2 总服务器 server ;;
         9)
             menu_heading '工具箱维护'
             show_vt_version
@@ -754,6 +853,8 @@ submenu() {
             4:1) open_component pm '端口流量管理（PM）' || pause ;;
             4:2) open_component tb '每日流量调节（TB）' || pause ;;
             5:1) dispatch network_audit.sh || pause ;;
+            6:1) open_backup client || pause ;;
+            6:2) open_backup server || pause ;;
             9:1) show_status; pause ;;
             9:2)
                 if [[ $VT_COMMAND == vt ]]; then update_self; pause
@@ -773,7 +874,7 @@ main_menu() {
         case $choice in
             0) return 0 ;;
             2) submenu "$choice" ;;
-            1|3|4|5|9)
+            1|3|4|5|6|9)
                 if [[ $OS_ID == alpine ]]; then menu_warn '无效选项，请按菜单输入编号。'
                 elif [[ $VT_COMMAND == vt-intranet && $choice != 9 ]]; then
                     case $choice in
@@ -829,6 +930,7 @@ main() {
     if [[ -z $SCRIPT_DIR && -f ${BASH_SOURCE[0]} ]]; then
         SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
     fi
+    auto_install_self
     main_menu
 }
 

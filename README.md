@@ -7,9 +7,10 @@
 **公网版**
 
 ```bash
-curl -fsSL -o vt.sh https://raw.githubusercontent.com/white-u/vps_script/main/vt.sh
-bash vt.sh
+bash <(curl -fsSL https://raw.githubusercontent.com/white-u/vps_script/main/vt.sh)
 ```
+
+用 root 运行时会自动安装 `vt` 命令，已安装的版本较旧时会一并更新，以后直接运行 `vt`。运行后没有任何输出，说明下载失败，请检查服务器能否访问 GitHub。
 
 Debian / Ubuntu 缺少下载工具时，运行 `apt-get install -y curl ca-certificates`。
 
@@ -39,6 +40,7 @@ Debian / Ubuntu 缺少下载工具时，运行 `apt-get install -y curl ca-certi
 | 每日流量调节 | `tb` | [入站流量调节](TRAFFIC_BALANCE_DOC.md) |
 | 网络诊断 | `network_audit.sh` | [延迟、路由与吞吐](#网络诊断) |
 | 云端中控 | `worker.js` | [Cloudflare 与 Telegram 部署](部署教程.md) |
+| 备份 | `bk` / `bk-server` | [按应用挑选内容的加密备份](BK_DOC.md) |
 
 [维护导航](AGENTS.md)
 
@@ -73,7 +75,7 @@ Debian / Ubuntu 缺少下载工具时，运行 `apt-get install -y curl ca-certi
 
 | 版本 | 安装或本地更新 | 启动命令 |
 | --- | --- | --- |
-| 公网版 | `bash vt.sh --install` | `vt` |
+| 公网版 | 一键命令自动安装，或 `bash vt.sh --install` | `vt` |
 | 内网版 | `bash vt-intranet.sh --install` | `vt-intranet --bundle /path/to/bundle` |
 
 **9. 工具箱维护**提供组件状态、本地安装和入口卸载。公网版也可在线更新。各组件的卸载入口在对应组件菜单。

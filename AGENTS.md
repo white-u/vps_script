@@ -13,6 +13,7 @@
 | 网络诊断 | [network_audit.sh](network_audit.sh) 的 `main`、`ping_measure`、`trace_route`、`throughput` | 单次运行 |
 | 工具箱维护 | [vt.sh](vt.sh) 的 `show_status`、`install_self`、`update_self` 和 `uninstall_self` | `/usr/local/bin/vt`、`/usr/local/bin/vt-intranet` |
 | 云端中控 | [worker.js](worker.js) 接收 PM 上报，并提供 Telegram Bot 查询 | [部署指南](部署教程.md) |
+| 备份 | [vt.sh](vt.sh) 的 `open_backup`，[bk.py](bk.py) 的 `discover`、`build_plan`、`backup`、`restore_app`、`menu`，[bk-server.py](bk-server.py) 的 `cmd_add`、`cmd_check`、`menu` | `/etc/bk/`、`/etc/bk-server/`、总服务器存放目录，见 [BK_DOC.md](BK_DOC.md) |
 
 - 两版菜单面向 systemd 下的 Debian / Ubuntu（amd64、arm64）。内网版提供初始化、代理、内网 Realm 和维护。Alpine + OpenRC 只开放 sing-box。
 - 本地模式使用同目录脚本或已安装组件。系统依赖使用当前 APT 源。

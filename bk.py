@@ -1,0 +1,1722 @@
+#!/usr/bin/env python3
+"""bk：按应用挑选内容，每天加密备份到总服务器。
+
+安装：python3 bk.py install <本机名称> <总服务器地址:端口>
+"""
+
+import argparse
+import datetime as dt
+import fcntl
+import getpass
+import json
+import os
+import re
+import secrets
+import shlex
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from zoneinfo import ZoneInfo
+
+VERSION = "1.0.0"
+SOURCE_URL = "https://raw.githubusercontent.com/white-u/vps_script/main/bk.py"
+CONF_DIR = "/etc/bk"
+CONF = f"{CONF_DIR}/config.json"
+KEY = f"{CONF_DIR}/id_ed25519"
+KNOWN = f"{CONF_DIR}/known_hosts"
+PASS = f"{CONF_DIR}/password"
+SEL = f"{CONF_DIR}/selection.json"
+STATE = "/var/lib/bk/state.json"
+CACHE = "/var/cache/bk"
+STAGE = f"{CACHE}/stage"
+LISTS = f"{CACHE}/lists"
+LOCK = "/run/bk.lock"
+SEL_LOCK = "/run/bk-selection.lock"
+BIN = "/usr/local/bin/bk"
+UNIT = "/etc/systemd/system/bk.service"
+TIMER = "/etc/systemd/system/bk.timer"
+KEEP = ["--keep-daily", "7", "--keep-weekly", "4", "--keep-monthly", "6"]
+BIG = 500 * 1024 * 1024
+WALK_LIMIT = 20000
+
+LABELS = {
+    "config": ("配置", True), "db": ("数据库", True), "data": ("数据", True),
+    "refs": ("引用的文件", True), "state": ("状态与配置", True), "scripts": ("脚本", True),
+    "logs": ("日志", False), "cache": ("缓存和临时文件", False), "backups": ("自带备份", False),
+    "redownload": ("可重新下载的资源", False),
+}
+LOG_DIRS = {"log", "logs"}
+CACHE_DIRS = {"cache", ".cache", "tmp", "temp"}
+BACKUP_DIRS = {"backup", "backups"}
+CONFIG_EXT = (".json", ".yml", ".yaml", ".conf", ".toml", ".ini", ".env", ".cfg", ".xml",
+              ".properties", ".pem", ".key", ".crt")
+SKIP_SUFFIX = ("-wal", "-shm", "-journal", ".lock", ".pid", ".sock")
+SKIP_EXACT = {"/", "/etc", "/usr", "/usr/local", "/usr/local/bin", "/var", "/var/lib", "/var/log",
+              "/opt", "/home", "/root", "/srv", "/tmp", "/bin", "/sbin", "/lib", "/boot", "/mnt",
+              "/media", "/var/cache", "/var/tmp", "/etc/systemd", "/etc/systemd/system"}
+SKIP_PREFIX = ("/usr/", "/run/", "/proc/", "/sys/", "/dev/", "/tmp/", "/var/tmp/", "/lib", "/bin/",
+               "/sbin/", "/boot/", "/var/run/", "/var/lib/docker/", "/var/lib/containerd/",
+               "/etc/ssl/", "/etc/ssh/", "/etc/alternatives/", "/var/cache/", "/var/lib/apt/",
+               "/var/lib/dpkg/", "/etc/bk/", "/var/lib/bk/", "/var/lib/systemd/")
+SKIP_UNITS = re.compile(r"^(systemd-|getty@|serial-getty@|user@|user-runtime-dir@|dbus|ssh|cron|"
+                        r"rsyslog|networking|ifup@|apt-|unattended-upgrades|qemu-guest-agent|cloud-|"
+                        r"containerd|docker|chrony|ntp|polkit|udisks|ModemManager|NetworkManager|"
+                        r"wpa_supplicant|e2scrub|fstrim|man-db|logrotate|dpkg-db-backup|keyboard-setup|"
+                        r"console-setup|kmod|haveged|irqbalance|multipathd|snapd|bk\.|nftables|"
+                        r"iptables|netfilter-persistent|fail2ban|rc-local|grub|emergency|rescue|apparmor|auditd|ufw|"
+                        r"firewalld|lvm2|mdmonitor|mdadm|smartd|smartmontools|sysstat|acpid|atd|anacron|"
+                        r"rpcbind|nfs-|avahi|cups|bluetooth|open-iscsi|iscsid|tuned|rng-tools|hv-|vmtoolsd|"
+                        r"open-vm-tools|google-|walinuxagent|oracle-cloud-agent|getty|plymouth|setvtrgb)")
+DB_IMAGES = re.compile(r"(^|/)(mysql|mariadb|postgres|postgis|mongo|redis|valkey|influxdb|clickhouse|"
+                       r"elasticsearch)(:|$|@)")
+
+
+# ---------- 基础 ----------
+
+def _diag(code, label, msg):
+    msg = str(msg)
+    if msg and msg[-1] not in "。！？：）)":
+        msg += "。"
+    tag = f"\033[{code}m{label}\033[0m" if sys.stderr.isatty() and "NO_COLOR" not in os.environ else label
+    print(f"{tag}{msg}", file=sys.stderr)
+
+
+def error(msg):
+    _diag("31", "错误：", msg)
+
+
+def warn(msg):
+    _diag("33", "警告：", msg)
+
+
+def success(msg):
+    msg = str(msg)
+    if msg and msg[-1] not in "。！？：）)":
+        msg += "。"
+    tag = "\033[32m完成：\033[0m" if sys.stdout.isatty() and "NO_COLOR" not in os.environ else "完成："
+    print(f"{tag}{msg}")
+
+
+def die(msg, code=1):
+    error(msg)
+    sys.exit(code)
+
+
+def run(cmd, check=True, **kw):
+    return subprocess.run(cmd, check=check, text=True, **kw)
+
+
+def out(cmd):
+    r = run(cmd, check=False, capture_output=True)
+    return r.stdout if r.returncode == 0 else ""
+
+
+def load(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return default
+
+
+def save(path, data, mode=0o600):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def need_root():
+    if os.geteuid() != 0:
+        die("此操作需要 root 权限")
+
+
+def conf():
+    c = load(CONF, None)
+    if not c:
+        die("还没有安装，先运行 bk install <本机名称> <总服务器地址:端口>")
+    return c
+
+
+def selection():
+    s = load(SEL, {})
+    s.setdefault("apps", {})
+    s.setdefault("paths", [])
+    s.setdefault("ignored", [])
+    return s
+
+
+def fmt_size(n):
+    n = float(n or 0)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def fmt_time(ts, c=None, with_date=True):
+    z = ZoneInfo((c or conf()).get("tz", "UTC"))
+    return dt.datetime.fromtimestamp(ts, z).strftime("%m-%d %H:%M" if with_date else "%H:%M")
+
+
+def size_of(paths):
+    paths = [p for p in paths if os.path.lexists(p)]
+    if not paths:
+        return 0
+    r = run(["du", "-sbc", "--"] + paths, check=False, capture_output=True)
+    try:
+        return int(r.stdout.strip().splitlines()[-1].split()[0])
+    except (IndexError, ValueError):
+        return 0
+
+
+def skipped(p):
+    return p in SKIP_EXACT or p.startswith(SKIP_PREFIX)
+
+
+def head(path, n=16):
+    try:
+        with open(path, "rb") as f:
+            return f.read(n)
+    except OSError:
+        return b""
+
+
+def is_sqlite(path):
+    return head(path) == b"SQLite format 3\x00"
+
+
+def is_elf(path):
+    return head(path, 4) == b"\x7fELF"
+
+
+def is_text(path):
+    b = head(path, 2048)
+    return b"\x00" not in b
+
+
+class Lock:
+    """备份与恢复互斥；被占用时直接报错。"""
+    def __enter__(self):
+        self.f = open(LOCK, "w")
+        try:
+            fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            self.f.close()
+            die("有其他备份或恢复正在执行，请稍后重试")
+
+    def __exit__(self, *a):
+        self.f.close()
+
+
+class SelLock:
+    """选择记录的读改写；时间很短，排队等待。"""
+    def __enter__(self):
+        self.f = open(SEL_LOCK, "w")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+
+    def __exit__(self, *a):
+        self.f.close()
+
+
+class NoInterrupt:
+    """替换数据期间暂缓 Ctrl+C 和 TERM，结束后再处理。"""
+    SIGS = {signal.SIGINT, signal.SIGTERM}
+
+    def __enter__(self):
+        signal.pthread_sigmask(signal.SIG_BLOCK, self.SIGS)
+
+    def __exit__(self, *a):
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, self.SIGS)
+
+
+# ---------- 总服务器连接 ----------
+
+def ssh_sftp_cmd(c):
+    """restic 用的 ssh 命令：选项和 -s 必须放在目标地址之前。"""
+    return ["ssh", "-i", KEY, "-p", str(c["port"]), "-o", f"UserKnownHostsFile={KNOWN}",
+            "-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20",
+            "-o", "ServerAliveInterval=30", "-s", f"bk-{c['name']}@{c['host']}", "sftp"]
+
+
+def sftp(c, commands):
+    cmd = ["sftp", "-q", "-b", "-", "-i", KEY, "-P", str(c["port"]), "-o", f"UserKnownHostsFile={KNOWN}",
+           "-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20",
+           f"bk-{c['name']}@{c['host']}"]
+    return run(cmd, check=False, input="\n".join(commands) + "\n", capture_output=True)
+
+
+def restic(c, args, **kw):
+    env = dict(os.environ, RESTIC_REPOSITORY=f"sftp:bk-{c['name']}@{c['host']}:/repo",
+               RESTIC_PASSWORD_FILE=PASS, RESTIC_CACHE_DIR=f"{CACHE}/restic")
+    opts = ["-o", "sftp.command=" + shlex.join(ssh_sftp_cmd(c))]
+    return run(["restic"] + opts + args, env=env, **kw)
+
+
+def restic_ok(c, args):
+    r = restic(c, args, check=False, capture_output=True)
+    if r.returncode != 0:
+        die((r.stderr.strip().splitlines() or ["restic 失败"])[-1])
+    return r.stdout
+
+
+# ---------- 发现应用 ----------
+
+class App:
+    def __init__(self, aid, kind, where):
+        self.id, self.kind, self.where = aid, kind, where
+        self.items = {}      # key -> dict(label, paths, default, tables?, requires?, unsupported?)
+        self.assigned = set()
+        self.programs = []
+        self.control = {}
+
+    def add(self, key, path, label=None, default=None):
+        if path in self.assigned:
+            return
+        self.assigned.add(path)
+        base = key.split(":")[0]
+        lab, dflt = LABELS.get(base, (key, True))
+        it = self.items.setdefault(key, {"label": label or lab, "paths": [],
+                                         "default": dflt if default is None else default})
+        it["paths"].append(path)
+
+    def classify(self, root):
+        """把目录的直接子项按用途归类。"""
+        try:
+            entries = sorted(os.scandir(root), key=lambda e: e.name)
+        except OSError:
+            return
+        for e in entries:
+            p, name = e.path, e.name.lower()
+            if p in self.assigned or name.endswith(SKIP_SUFFIX):
+                continue
+            try:
+                if e.is_dir(follow_symlinks=False):
+                    if name in LOG_DIRS:
+                        self.add("logs", p)
+                    elif name in CACHE_DIRS:
+                        self.add("cache", p)
+                    elif name in BACKUP_DIRS:
+                        self.add("backups", p)
+                    else:
+                        self.add("data", p)
+                elif e.is_file(follow_symlinks=False):
+                    if is_sqlite(p):
+                        self.add("db", p)
+                    elif is_elf(p):
+                        self.programs.append(p)
+                    elif name.endswith(".log") or re.search(r"\.log\.\d+(\.gz)?$", name):
+                        self.add("logs", p)
+                    elif name.endswith(CONFIG_EXT) or name in (".env", "env"):
+                        self.add("config", p)
+                    else:
+                        self.add("data", p)
+                elif e.is_symlink():
+                    self.add("data", p)
+            except OSError:
+                continue
+
+    def looks_like_app_dir(self, root):
+        try:
+            for e in os.scandir(root):
+                if e.is_file(follow_symlinks=False) and (
+                        e.name.lower().endswith(CONFIG_EXT) or is_sqlite(e.path)):
+                    return True
+        except OSError:
+            pass
+        return False
+
+    def scan_refs(self):
+        """在配置文件里找写到的其他路径（证书、日志等）。"""
+        files = []
+        for key in ("config", "state"):
+            for p in self.items.get(key, {}).get("paths", []):
+                if os.path.isfile(p):
+                    files.append(p)
+                elif os.path.isdir(p):
+                    for dirpath, _, names in os.walk(p):
+                        files += [os.path.join(dirpath, n) for n in names]
+                        if len(files) > 200:
+                            break
+        found = []
+        for f in files[:200]:
+            try:
+                if os.path.getsize(f) > 512 * 1024 or not is_text(f):
+                    continue
+                with open(f, errors="ignore") as fh:
+                    text = fh.read()
+            except OSError:
+                continue
+            for m in re.finditer(r"(?<![\w/.])(/(?:etc|home|opt|srv|root|var|data|mnt)/[^\s\"'`;,)}{<>]+)", text):
+                found.append(m.group(1).rstrip("."))
+        for p in found:
+            rp = os.path.realpath(p)
+            if not os.path.exists(rp) or skipped(rp) or self.covered(rp) or self.in_program(rp):
+                continue
+            if rp.startswith("/var/log/") or rp.endswith(".log"):
+                self.add("logs", rp)
+            elif os.path.isfile(rp) and not is_elf(rp):
+                self.add("refs", rp)
+            elif os.path.isfile(rp):
+                self.programs.append(rp)
+
+    def in_program(self, p):
+        return any(p == q or p.startswith(q.rstrip("/") + "/") for q in self.programs)
+
+    def covered(self, p):
+        for q in self.assigned:
+            if p == q or p.startswith(q.rstrip("/") + "/"):
+                return True
+        return False
+
+    def to_dict(self):
+        return {"id": self.id, "kind": self.kind, "where": self.where, "control": self.control,
+                "programs": sorted(set(self.programs)),
+                "items": [dict(key=k, **v) for k, v in self.items.items() if v["paths"] or v.get("tables")]}
+
+
+def discover_docker():
+    apps = {}
+    if not shutil.which("docker"):
+        return apps
+    ids = out(["docker", "ps", "-aq"]).split()
+    if not ids:
+        return apps
+    try:
+        info = json.loads(out(["docker", "inspect"] + ids) or "[]")
+    except json.JSONDecodeError:
+        return apps
+    for ct in info:
+        labels = ct.get("Config", {}).get("Labels") or {}
+        name = ct["Name"].lstrip("/")
+        project = labels.get("com.docker.compose.project")
+        aid = project or name
+        app = apps.get(aid)
+        if not app:
+            app = apps[aid] = App(aid, "docker", "")
+            app.control = {"type": "docker", "containers": [], "images": []}
+            if project:
+                files = [f for f in labels.get("com.docker.compose.project.config_files", "").split(",") if f]
+                workdir = labels.get("com.docker.compose.project.working_dir", "")
+                app.control["compose"] = {"project": project, "files": files, "workdir": workdir}
+                app.where = workdir
+                for f in files + ([os.path.join(workdir, ".env")] if workdir else []):
+                    if os.path.isfile(f):
+                        app.add("config", os.path.realpath(f))
+        app.control["containers"].append(name)
+        image = ct.get("Config", {}).get("Image", "")
+        img_info = json.loads(out(["docker", "image", "inspect", ct.get("Image", "")]) or "[{}]")[0]
+        app.control["images"].append({"name": image, "id": ct.get("Image", ""),
+                                      "digests": img_info.get("RepoDigests") or []})
+        unsupported = bool(DB_IMAGES.search(image))
+        for m in ct.get("Mounts") or []:
+            src = m.get("Source", "")
+            if not src or m.get("Type") not in ("bind", "volume"):
+                continue
+            src = os.path.realpath(src)
+            if m.get("Type") == "bind" and (skipped(src) or src.endswith((".sock", "localtime", "timezone"))):
+                continue
+            if not app.where:
+                app.where = src
+            if unsupported:
+                app.items.setdefault("unsupported", {"label": "数据库目录（暂不支持，需要导出工具）",
+                                                     "paths": [], "default": False, "unsupported": True})
+                app.items["unsupported"]["paths"].append(src)
+                app.assigned.add(src)
+            elif os.path.isfile(src):
+                app.add("config", src)
+            elif m.get("Type") == "volume" or app.looks_like_app_dir(src):
+                app.classify(src)
+            else:
+                app.add(f"files:{src}", src, label=f"文件 {src}", default=False)
+    return apps
+
+
+def unit_props(units):
+    props = ["Id", "FragmentPath", "DropInPaths", "ExecStart", "WorkingDirectory", "EnvironmentFiles",
+             "StateDirectory", "ConfigurationDirectory", "ActiveState", "UnitFileState"]
+    text = out(["systemctl", "show", "--no-pager", "-p", ",".join(props)] + units)
+    res, cur = [], {}
+    for line in text.splitlines() + [""]:
+        if not line.strip():
+            if cur:
+                res.append(cur)
+            cur = {}
+            continue
+        k, _, v = line.partition("=")
+        cur[k] = v
+    return res
+
+
+def exec_paths(value):
+    paths = []
+    for m in re.finditer(r"argv\[\]=([^;]*)", value):
+        for tok in m.group(1).split():
+            tok = tok.split("=", 1)[1] if tok.startswith("-") and "=" in tok else tok
+            if tok.startswith("/"):
+                paths.append(tok)
+    return paths
+
+
+def package_priority(path):
+    pkg = out(["dpkg", "-S", path]).split(":")[0].strip()
+    if not pkg:
+        alt = path.replace("/usr/lib/", "/lib/", 1) if path.startswith("/usr/lib/") else ""
+        pkg = out(["dpkg", "-S", alt]).split(":")[0].strip() if alt else ""
+    return out(["dpkg-query", "-W", "-f", "${Priority}", pkg]).strip() if pkg else ""
+
+
+def unit_app_id(unit):
+    base = unit[:-8] if unit.endswith(".service") else unit
+    base = base.split("@")[0]
+    if base.startswith("node-manager-") and base != "node-manager-hub":
+        return "nodehelm-node"
+    if base == "node-manager-hub":
+        return "nodehelm-hub"
+    if base.startswith("1panel"):
+        return "1panel"
+    return base
+
+
+def discover_systemd():
+    names = set()
+    for line in out(["systemctl", "list-units", "--type=service", "--state=running", "--no-legend",
+                     "--plain"]).splitlines():
+        if line.split():
+            names.add(line.split()[0])
+    for line in out(["systemctl", "list-unit-files", "--type=service", "--state=enabled", "--no-legend"
+                     ]).splitlines():
+        if line.split():
+            names.add(line.split()[0])
+    names = sorted(n for n in names if not SKIP_UNITS.match(n) and not n.endswith("@.service"))
+    if not names:
+        return {}
+    apps = {}
+    for u in unit_props(names):
+        frag = u.get("FragmentPath", "")
+        if not frag:
+            continue
+        if not frag.startswith("/etc/") and package_priority(frag) in ("required", "important", "standard"):
+            continue
+        aid = unit_app_id(u["Id"])
+        app = apps.get(aid)
+        if not app:
+            app = apps[aid] = App(aid, "systemd", "")
+            app.control = {"type": "systemd", "units": []}
+        app.control["units"].append(u["Id"])
+        known = KNOWN_APPS.get(aid)
+        if known:
+            continue  # 由专门规则处理
+        if frag.startswith("/etc/"):
+            app.add("config", frag)
+        for d in u.get("DropInPaths", "").split():
+            if d.startswith("/etc/"):
+                app.add("config", d)
+        cands = exec_paths(u.get("ExecStart", ""))
+        for ef in u.get("EnvironmentFiles", "").split(" ("):
+            ef = ef.strip().split(" ")[0]
+            if ef.startswith("/"):
+                cands.append(ef)
+        wd = u.get("WorkingDirectory", "")
+        if wd.startswith("/"):
+            cands.append(wd)
+        cands += [f"/var/lib/{d}" for d in u.get("StateDirectory", "").split()]
+        cands += [f"/etc/{d}" for d in u.get("ConfigurationDirectory", "").split()]
+        etc_dir = f"/etc/{aid}"
+        if os.path.isdir(etc_dir):
+            app.add("config", etc_dir)
+        for p in cands:
+            rp = os.path.realpath(p)
+            if not os.path.exists(rp) or skipped(rp) or app.covered(rp):
+                continue
+            if os.path.isdir(rp):
+                if rp.startswith("/etc/"):
+                    app.add("config", rp)
+                else:
+                    app.classify(rp)
+                    app.where = app.where or rp
+            elif is_elf(rp):
+                app.programs.append(rp)
+                parent = os.path.dirname(rp)
+                if parent.startswith(("/opt/", "/srv/")) and not skipped(parent):
+                    app.classify(parent)
+                    app.where = app.where or parent
+            elif is_text(rp):
+                app.add("config", rp)
+                app.where = app.where or os.path.dirname(rp)
+    for aid, app in apps.items():
+        if aid in KNOWN_APPS:
+            KNOWN_APPS[aid](app)
+        app.scan_refs()
+    return apps
+
+
+# ---------- 已知应用 ----------
+
+def known_nodehelm_hub(app):
+    u = unit_props(["node-manager-hub.service"])[0]
+    args = re.search(r"argv\[\]=([^;]*)", u.get("ExecStart", ""))
+    argv = args.group(1).split() if args else []
+    db, listen = None, None
+    for i, a in enumerate(argv):
+        if a == "--db" and i + 1 < len(argv):
+            db = argv[i + 1]
+        if a == "--listen" and i + 1 < len(argv):
+            listen = argv[i + 1]
+    db = os.path.realpath(db or "/var/lib/node-manager-hub/hub.db")
+    d = os.path.dirname(db)
+    app.where = d
+    if u.get("FragmentPath", "").startswith("/etc/"):
+        app.add("config", u["FragmentPath"], label="服务配置和主题")
+    for x in u.get("DropInPaths", "").split():
+        app.add("config", x)
+    app.add("config", os.path.join(d, "themes"))
+    app.add("db", db, label="核心数据：设置、节点、规则、密钥")
+    if os.path.exists(f"{db}.management.key"):
+        app.add("db", f"{db}.management.key")
+    app.items["db:history"] = {"label": "监控历史：CPU/内存/流量曲线、延迟记录", "paths": [], "default": False,
+                               "requires": "db", "tables": {db: ["metric", "metric_hour", "ping_record",
+                                                                 "ping_hour", "link_record"]}}
+    app.items["db:ops"] = {"label": "操作记录：服务管理操作历史", "paths": [], "default": False,
+                           "requires": "db", "tables": {db: ["managed_operation"]}}
+    app.classify(d)
+    app.programs.append("/opt/node-manager-hub")
+    if listen:
+        app.control["check"] = f"http://{listen}/"
+
+
+def known_nodehelm_node(app):
+    for u in unit_props(app.control["units"]):
+        if u.get("FragmentPath", "").startswith("/etc/"):
+            app.add("config", u["FragmentPath"], label="服务配置")
+    d = "/var/lib/node-manager"
+    app.where = d
+    if os.path.isdir(d):
+        for e in sorted(os.scandir(d), key=lambda e: e.name):
+            if e.name.endswith(SKIP_SUFFIX):
+                continue
+            if e.name == "component-backups":
+                app.add("backups", e.path, label="组件更新前的备份")
+            else:
+                app.add("state", e.path)
+    app.programs.append("/opt/node-manager")
+
+
+def known_1panel(app):
+    base = "/opt"
+    try:
+        with open("/usr/local/bin/1pctl") as f:
+            m = re.search(r'^BASE_DIR=["\']?([^"\'\n]+)', f.read(), re.M)
+            if m:
+                base = m.group(1)
+    except OSError:
+        pass
+    root = os.path.join(base, "1panel")
+    app.where = root
+    for u in unit_props(app.control["units"]):
+        if u.get("FragmentPath", "").startswith("/etc/"):
+            app.add("config", u["FragmentPath"], label="面板设置和应用配置")
+    if os.path.exists("/usr/local/bin/1pctl"):
+        app.add("config", "/usr/local/bin/1pctl")
+    for sub in ("apps", "docker", "firewall", "runtime", "mcp"):
+        p = os.path.join(root, sub)
+        if os.path.exists(p):
+            app.add("config", p)
+    dbdir = os.path.join(root, "db")
+    app.assigned.add(dbdir)
+    groups = {"monitor": ("db:monitor", "监控记录"), "gpu_monitor": ("db:monitor", "监控记录"),
+              "task": ("db:task", "任务记录")}
+    if os.path.isdir(dbdir):
+        for e in sorted(os.scandir(dbdir), key=lambda e: e.name):
+            if not e.name.endswith(".db"):
+                continue
+            key, label = groups.get(e.name[:-3], ("db", "面板数据库"))
+            app.add(key, e.path, label=label, default=key == "db")
+    for sub, key in (("backup", "backups"), ("log", "logs"), ("tmp", "cache"), ("geo", "redownload"),
+                     ("resource", "redownload")):
+        p = os.path.join(root, sub)
+        if os.path.exists(p):
+            app.add(key, p)
+    app.classify(root)
+
+
+def known_caddy(app):
+    app.add("config", "/etc/caddy")
+    for u in unit_props(app.control["units"]):
+        for x in u.get("DropInPaths", "").split():
+            if x.startswith("/etc/"):
+                app.add("config", x)
+    auto = "/var/lib/caddy/.local/share/caddy"
+    if os.path.isdir(auto):
+        app.add("auto", auto, label="自动申请的证书（可重新申请）", default=False)
+    app.where = "/etc/caddy"
+
+
+KNOWN_APPS = {"nodehelm-hub": known_nodehelm_hub, "nodehelm-node": known_nodehelm_node,
+              "1panel": known_1panel, "caddy": known_caddy}
+
+
+def discover_cron():
+    lines = out(["crontab", "-l"]).splitlines()
+    for f in sorted(os.listdir("/etc/cron.d")) if os.path.isdir("/etc/cron.d") else []:
+        p = f"/etc/cron.d/{f}"
+        if f.startswith(".") or f in ("bk-server",) or package_priority(p):
+            continue
+        try:
+            with open(p) as fh:
+                lines += fh.read().splitlines()
+        except OSError:
+            pass
+    app = App("cron", "cron", "定时任务")
+    app.control = {"type": "none"}
+    for line in lines:
+        if line.strip().startswith("#") or not line.strip():
+            continue
+        for m in re.finditer(r"(?<![\w.])(/[^\s;|&>\"']+)", line):
+            rp = os.path.realpath(m.group(1))
+            if not os.path.isfile(rp) or skipped(rp) or rp == BIN:
+                continue
+            if "/.acme.sh/" in rp:
+                acme = rp.split("/.acme.sh/")[0] + "/.acme.sh"
+                if acme not in app.assigned:
+                    app.add("acme", acme, label=f"acme.sh 证书和账号 {acme}", default=True)
+            elif not app.covered(rp):
+                app.add("scripts", rp)
+    return {"cron": app} if app.items else {}
+
+
+def discover():
+    apps = {}
+    apps.update(discover_systemd())
+    for aid, app in discover_docker().items():
+        apps[aid if aid not in apps else f"{aid}-docker"] = app
+    apps.update(discover_cron())
+    res = {k: v.to_dict() for k, v in apps.items()}
+    return {k: v for k, v in res.items() if v["items"]}
+
+
+def custom_app(paths):
+    return {"id": "paths", "kind": "custom", "where": "", "control": {"type": "none"}, "programs": [],
+            "items": [{"key": f"path:{p}", "label": p, "paths": [p], "default": True} for p in paths]}
+
+
+# ---------- 选择 ----------
+
+def short_paths(paths):
+    names = [os.path.basename(p.rstrip("/")) or p for p in paths]
+    if len(names) > 3:
+        return "、".join(names[:2]) + f" 等 {len(names)} 项"
+    return "、".join(names)
+
+
+def checklist(app, chosen, interactive):
+    items = app["items"]
+    sizes = {it["key"]: size_of(it["paths"]) for it in items}
+    if not chosen:
+        chosen = {it["key"] for it in items if it["default"] and not it.get("unsupported")
+                  and not (it["key"].startswith("data") and sizes[it["key"]] > BIG)}
+    while True:
+        print(f"\n{app['id']} 的内容：")
+        selectable = [it for it in items if not it.get("unsupported")]
+        for i, it in enumerate(selectable, 1):
+            mark = "x" if it["key"] in chosen else " "
+            desc = short_paths(it["paths"]) if it["paths"] else "（从数据库副本中裁剪）"
+            print(f"  {i:>2} [{mark}] {it['label']}  {desc}  {fmt_size(sizes[it['key']]) if it['paths'] else ''}")
+        for it in items:
+            if it.get("unsupported"):
+                print(f"      [-] {it['label']}  {short_paths(it['paths'])}")
+        if app.get("programs"):
+            print(f"      程序不备份：{short_paths(app['programs'])}")
+        if not interactive:
+            break
+        ans = input("输入编号切换勾选，回车确认：").strip()
+        if not ans:
+            break
+        for tok in re.split(r"[\s,，]+", ans):
+            if tok.isdigit() and 1 <= int(tok) <= len(selectable):
+                it = selectable[int(tok) - 1]
+                if it["key"] in chosen:
+                    chosen.discard(it["key"])
+                    chosen -= {x["key"] for x in items if x.get("requires") == it["key"]}
+                else:
+                    chosen.add(it["key"])
+                    if it.get("requires"):
+                        chosen.add(it["requires"])
+    total = sum(sizes[k] for k in chosen if k in sizes)
+    return chosen, total
+
+
+def cmd_scan(a):
+    need_root()
+    conf()
+    apps = discover()
+    sel = selection()
+    groups = {"已备份": [], "未备份": [], "已忽略": []}
+    for aid, app in sorted(apps.items()):
+        g = "已备份" if aid in sel["apps"] else "已忽略" if aid in sel["ignored"] else "未备份"
+        kind = {"docker": "Docker", "systemd": "系统服务", "cron": "定时任务"}.get(app["kind"], app["kind"])
+        groups[g].append(f"    {aid:<16}{kind:<8}{app['where']}")
+    for aid in sel["apps"]:
+        if aid not in apps:
+            groups["已备份"].append(f"    {aid:<16}（本机已找不到）")
+    if sel["paths"]:
+        groups["已备份"].append(f"    {'paths':<16}{'路径':<8}{len(sel['paths'])} 个")
+    for g, rows in groups.items():
+        if rows:
+            print(f"  {g}")
+            print("\n".join(rows))
+    st = load(STATE, {})
+    st["notified"] = sorted(set(st.get("notified", [])) | set(apps))
+    save(STATE, st)
+    print("\n加入备份：bk add <名称>")
+
+
+def cmd_add(a):
+    need_root()
+    conf()
+    sel = selection()
+    if a.target.startswith("/"):
+        p = os.path.realpath(a.target)
+        if not os.path.exists(p):
+            die(f"{p} 不存在")
+        with SelLock():
+            sel = selection()
+            if p not in sel["paths"]:
+                sel["paths"].append(p)
+                save(SEL, sel)
+        success(f"已加入 {p}（{fmt_size(size_of([p]))}）")
+        return
+    apps = discover()
+    app = apps.get(a.target)
+    if not app:
+        die(f"没有找到应用 {a.target}，运行 bk scan 查看")
+    prev = set(sel["apps"].get(a.target, {}).get("keys", []))
+    chosen, total = checklist(app, prev, sys.stdin.isatty() and not a.yes)
+    if not chosen:
+        die("没有勾选任何内容，未加入")
+    with SelLock():
+        sel = selection()
+        sel["apps"][a.target] = {"keys": sorted(chosen), "app": app}
+        if a.target in sel["ignored"]:
+            sel["ignored"].remove(a.target)
+        save(SEL, sel)
+    labels = [it["label"].split("：")[0] for it in app["items"] if it["key"] in chosen]
+    success(f"已{'更新' if prev else '加入'} {a.target}：{'、'.join(labels)}，约 {fmt_size(total)}")
+
+
+def cmd_remove(a):
+    need_root()
+    with SelLock():
+        sel = selection()
+        if a.target.startswith("/"):
+            p = os.path.realpath(a.target)
+            if p not in sel["paths"]:
+                die(f"{p} 不在备份里")
+            sel["paths"].remove(p)
+        elif a.target in sel["apps"]:
+            del sel["apps"][a.target]
+        else:
+            die(f"{a.target} 不在备份里")
+        save(SEL, sel)
+    success(f"已不再备份 {a.target}，历史备份保留")
+
+
+def cmd_ignore(a):
+    need_root()
+    with SelLock():
+        sel = selection()
+        if a.target not in sel["ignored"]:
+            sel["ignored"].append(a.target)
+        save(SEL, sel)
+    success(f"已忽略 {a.target}，不再提醒")
+
+
+# ---------- 备份 ----------
+
+def build_plan(sel, apps):
+    """根据选择和当前发现结果，得出要备份的路径、排除项和数据库副本。"""
+    plan = {"include": [], "exclude": set(), "dbs": {}, "warnings": [], "apps": {}}
+    for aid, entry in sel["apps"].items():
+        app = apps.get(aid)
+        if not app:
+            app = entry["app"]
+            plan["warnings"].append(f"应用 {aid} 本机已找不到，按上次记录的路径备份")
+        else:
+            entry["app"] = app
+        keys = set(entry["keys"])
+        drop = {}
+        for it in app["items"]:
+            if it.get("unsupported"):
+                continue
+            if it["key"] in keys:
+                for p in it["paths"]:
+                    if os.path.lexists(p):
+                        plan["include"].append(p)
+                    else:
+                        plan["warnings"].append(f"{aid}：{p} 不存在")
+            else:
+                plan["exclude"].update(it["paths"])
+                for db, tables in (it.get("tables") or {}).items():
+                    drop.setdefault(db, set()).update(tables)
+        for db, tables in drop.items():
+            plan["dbs"].setdefault(db, set()).update(tables)
+        plan["apps"][aid] = {"app": app, "keys": sorted(keys)}
+    for p in sel["paths"]:
+        if os.path.lexists(p):
+            plan["include"].append(p)
+        else:
+            plan["warnings"].append(f"{p} 不存在")
+    if sel["paths"]:
+        plan["apps"]["paths"] = {"app": custom_app(sel["paths"]), "keys": [f"path:{p}" for p in sel["paths"]]}
+    # 找出所选路径里的 SQLite 数据库：导出一致副本，原文件排除
+    files_keys = set()
+    for aid, x in plan["apps"].items():
+        for it in x["app"]["items"]:
+            if it["key"].startswith(("files:", "path:")) and it["key"] in x["keys"]:
+                files_keys.update(it["paths"])
+    for p in plan["include"]:
+        if p in files_keys:
+            continue
+        if os.path.isfile(p) and is_sqlite(p):
+            plan["dbs"].setdefault(p, set())
+        elif os.path.isdir(p):
+            n = 0
+            for dirpath, dirs, names in os.walk(p):
+                dirs[:] = [d for d in dirs if os.path.join(dirpath, d) not in plan["exclude"]]
+                for name in names:
+                    n += 1
+                    fp = os.path.join(dirpath, name)
+                    if fp not in plan["exclude"] and not os.path.islink(fp) and is_sqlite(fp):
+                        plan["dbs"].setdefault(fp, set())
+                if n > WALK_LIMIT:
+                    break
+    plan["include"] = sorted(set(plan["include"]))
+    for db in plan["dbs"]:
+        plan["exclude"].update({db, f"{db}-wal", f"{db}-shm", f"{db}-journal"})
+    return plan
+
+
+def dump_db(src, dest, drop):
+    import sqlite3
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    st = os.stat(src)
+
+    def copy_from(path, uri):
+        s = sqlite3.connect(path, uri=uri, timeout=60)
+        d = sqlite3.connect(dest)
+        try:
+            s.backup(d)
+        finally:
+            s.close()
+            d.close()
+
+    try:
+        copy_from(f"file:{urllib.parse.quote(src)}?mode=ro", True)
+    except sqlite3.Error:
+        # 只读打开失败（如缺少 -shm）时，复制后再导出
+        if os.path.exists(dest):
+            os.remove(dest)
+        tmp = tempfile.mkdtemp(dir=CACHE)
+        try:
+            for suf in ("", "-wal"):
+                if os.path.exists(src + suf):
+                    shutil.copy2(src + suf, os.path.join(tmp, "db" + suf))
+            copy_from(os.path.join(tmp, "db"), False)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    if drop:
+        d = sqlite3.connect(dest)
+        have = {r[0] for r in d.execute("select name from sqlite_master where type='table'")}
+        for t in sorted(drop & have):
+            d.execute(f'DELETE FROM "{t}"')
+        d.commit()
+        d.execute("VACUUM")
+        d.close()
+    os.chown(dest, st.st_uid, st.st_gid)
+    os.chmod(dest, stat.S_IMODE(st.st_mode))
+
+
+def stage_db(p):
+    return os.path.join(STAGE, "db", p.lstrip("/"))
+
+
+def restic_pattern(p):
+    return re.sub(r"([\\*?\[])", r"\\\1", p)
+
+
+def send_receipt(c, r):
+    os.makedirs(CACHE, exist_ok=True)
+    local = os.path.join(CACHE, "receipt.json")
+    save(local, r)
+    name = f"receipt-{r['start']}-{secrets.token_hex(3)}.json"
+    res = sftp(c, [f"put {local} /status/{name}"])
+    os.remove(local)
+    return res.returncode == 0
+
+
+def cmd_run(a):
+    need_root()
+    c = conf()
+    with Lock():
+        start = int(time.time())
+        r = {"name": c["name"], "start": start, "time": c["time"], "version": VERSION, "warnings": []}
+        st = load(STATE, {})
+        try:
+            sel = selection()
+            apps = discover()
+            if a.auto:
+                known = set(sel["apps"]) | set(sel["ignored"]) | set(st.get("notified", []))
+                r["new_apps"] = sorted(set(apps) - known)
+            if not sel["apps"] and not sel["paths"]:
+                if a.dry or not a.auto:
+                    die("还没有选择备份内容，先运行 bk scan 和 bk add")
+                r.update(status="empty", end=int(time.time()))
+            else:
+                plan = build_plan(sel, apps)
+                if a.dry:
+                    show_plan(plan)
+                    return dry_run(c, plan)
+                res = backup(c, plan, sel)
+                res["warnings"] = plan["warnings"] + res["warnings"]
+                r.update(res)
+                with SelLock():  # 只更新应用记录，保留备份期间的其他修改
+                    fresh = selection()
+                    for aid, entry in sel["apps"].items():
+                        if aid in fresh["apps"]:
+                            fresh["apps"][aid]["app"] = entry["app"]
+                    save(SEL, fresh)
+        except SystemExit:
+            if a.auto:
+                r.update(status="fail", error="脚本退出", end=int(time.time()))
+            else:
+                raise
+        except Exception as e:  # noqa: BLE001 失败也要发回执
+            r.update(status="fail", error=str(e).strip().splitlines()[-1][:300] if str(e).strip() else type(e).__name__,
+                     end=int(time.time()))
+        finally:
+            shutil.rmtree(STAGE, ignore_errors=True)
+            shutil.rmtree(LISTS, ignore_errors=True)
+        if not a.auto:
+            if r["status"] == "ok":
+                success(f"备份完成，用时 {r['end'] - start} 秒，新增 {fmt_size(r.get('added'))}")
+            for w in r["warnings"]:
+                warn(w)
+        sent = send_receipt(c, r)
+        if sent and r.get("new_apps"):
+            st["notified"] = sorted(set(st.get("notified", [])) | set(r["new_apps"]))
+        st["last"] = r
+        save(STATE, st)
+        if not sent:
+            warn("回执上传失败，总服务器会按未收到备份提醒")
+        if r["status"] == "fail":
+            die(r["error"])
+
+
+def prepare_stage(plan, sel):
+    shutil.rmtree(STAGE, ignore_errors=True)
+    os.makedirs(f"{STAGE}/meta", mode=0o700)
+    for db, drop in plan["dbs"].items():
+        dump_db(db, stage_db(db), drop)
+    meta = {"version": VERSION, "time": int(time.time()), "apps": {}}
+    for aid, x in plan["apps"].items():
+        meta["apps"][aid] = {"app": x["app"], "keys": x["keys"],
+                             "dbs": [d for d in plan["dbs"] if any(
+                                 d == p or d.startswith(p.rstrip("/") + "/")
+                                 for it in x["app"]["items"] if it["key"] in x["keys"] for p in it["paths"])]}
+        if x["app"]["kind"] == "docker":
+            for ct in x["app"]["control"].get("containers", []):
+                with open(f"{STAGE}/meta/docker-{ct}.json", "w") as f:
+                    f.write(out(["docker", "inspect", ct]))
+        if x["app"]["kind"] == "cron":
+            with open(f"{STAGE}/meta/crontab.txt", "w") as f:
+                f.write(out(["crontab", "-l"]))
+    save(f"{STAGE}/meta/selection.json", meta)
+
+
+def write_lists(plan):
+    os.makedirs(LISTS, mode=0o700, exist_ok=True)
+    inc, exc = f"{LISTS}/include.txt", f"{LISTS}/exclude.txt"
+    with open(inc, "w") as f:
+        f.write("\n".join(plan["include"] + [STAGE]) + "\n")
+    with open(exc, "w") as f:
+        f.write("\n".join(restic_pattern(p) for p in sorted(plan["exclude"])) + "\n")
+    return inc, exc
+
+
+def backup(c, plan, sel):
+    prepare_stage(plan, sel)
+    inc, exc = write_lists(plan)
+    res = restic(c, ["backup", "--files-from-verbatim", inc, "--exclude-file", exc, "--host", c["name"],
+                     "--tag", "bk", "--json", "--quiet"], check=False, capture_output=True)
+    summary = {}
+    for line in res.stdout.splitlines():
+        try:
+            j = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if j.get("message_type") == "summary":
+            summary = j
+    warnings = []
+    if res.returncode == 3:
+        warnings.append("部分文件读取失败，其余已备份")
+    elif res.returncode != 0 or not summary:
+        raise RuntimeError((res.stderr.strip().splitlines() or ["restic 备份失败"])[-1])
+    forget = ["forget", "--host", c["name"], "--tag", "bk"] + KEEP
+    if dt.date.today().weekday() == 6:
+        forget.append("--prune")
+    fr = restic(c, forget + ["--quiet"], check=False, capture_output=True)
+    if fr.returncode != 0:
+        warnings.append("清理旧备份失败：" + (fr.stderr.strip().splitlines() or [""])[-1])
+    return {"status": "ok", "end": int(time.time()), "added": summary.get("data_added", 0),
+            "files": summary.get("total_files_processed", 0), "bytes": summary.get("total_bytes_processed", 0),
+            "snapshot": summary.get("snapshot_id", "")[:8], "warnings": warnings}
+
+
+def show_plan(plan):
+    for aid, x in plan["apps"].items():
+        print(f"{aid}")
+        for it in x["app"]["items"]:
+            if it.get("unsupported"):
+                continue
+            mark = "备份" if it["key"] in x["keys"] else "不备份"
+            print(f"  {mark:<4} {it['label']}")
+            if it["key"] in x["keys"]:
+                for p in it["paths"]:
+                    tag = "  （数据库副本）" if p in plan["dbs"] else ""
+                    print(f"         {p}{tag}")
+    for db, drop in plan["dbs"].items():
+        if drop:
+            print(f"  {db} 副本中清空：{'、'.join(sorted(drop))}")
+    for w in plan["warnings"]:
+        warn(w)
+
+
+def dry_run(c, plan):
+    total = size_of(plan["include"]) - size_of([p for p in plan["exclude"] if os.path.exists(p)
+                                               and any(p.startswith(i.rstrip('/') + '/') or p == i
+                                                       for i in plan["include"])])
+    print(f"\n合计约 {fmt_size(max(total, 0))}（数据库按原文件大小估算）")
+
+
+# ---------- 历史与恢复 ----------
+
+def snapshots(c):
+    try:
+        snaps = json.loads(restic_ok(c, ["snapshots", "--host", c["name"], "--tag", "bk", "--json"]) or "[]")
+    except json.JSONDecodeError:
+        snaps = []
+    for s in snaps:
+        s["ts"] = int(dt.datetime.fromisoformat(re.sub(r"(\.\d{6})\d*", r"\1", s["time"])).timestamp())
+    return sorted(snaps, key=lambda s: s["ts"], reverse=True)
+
+
+def cmd_history(a):
+    need_root()
+    c = conf()
+    snaps = snapshots(c)
+    if not snaps:
+        print("还没有备份")
+        return
+    for i, s in enumerate(snaps, 1):
+        sm = s.get("summary") or {}
+        print(f"  {i:>2}  {fmt_time(s['ts'], c)}  {s['short_id']}  "
+              f"{fmt_size(sm.get('total_bytes_processed'))}  新增 {fmt_size(sm.get('data_added'))}")
+
+
+def pick_snapshot(c, which):
+    snaps = snapshots(c)
+    if not snaps:
+        die("还没有备份")
+    if which is None:
+        if not sys.stdin.isatty():
+            return snaps[0]
+        for i, s in enumerate(snaps[:20], 1):
+            print(f"  {i:>2}  {fmt_time(s['ts'], c)}  {s['short_id']}")
+        ans = input("选择时间点（回车为最新）：").strip()
+        which = ans or "1"
+    if which.isdigit() and 1 <= int(which) <= len(snaps):
+        return snaps[int(which) - 1]
+    for s in snaps:
+        if s["short_id"] == which or s["id"].startswith(which):
+            return s
+    die(f"没有找到备份 {which}")
+
+
+def cmd_restore(a):
+    need_root()
+    c = conf()
+    snap = pick_snapshot(c, a.at)
+    if not a.app:
+        return restore_files(c, snap, a.path)
+    return restore_app(c, snap, a.app, a.yes)
+
+
+def restore_files(c, snap, path):
+    if path is None and sys.stdin.isatty():
+        path = input("要恢复的路径（回车为全部）：").strip() or None
+    stamp = dt.datetime.fromtimestamp(snap["ts"], ZoneInfo(c["tz"])).strftime("%Y%m%d-%H%M")
+    target = f"/root/bk-restore-{stamp}"
+    args = ["restore", snap["id"], "--target", target]
+    if path:
+        args += ["--include", path]
+    restic_ok(c, args)
+    success(f"已恢复到 {target}")
+
+
+def app_stop(ctl):
+    if ctl.get("type") == "systemd":
+        run(["systemctl", "stop"] + ctl["units"], check=False)
+    elif ctl.get("type") == "docker":
+        if ctl.get("compose"):
+            run(compose_cmd(ctl) + ["stop"], check=False, capture_output=True)
+        else:
+            run(["docker", "stop"] + ctl["containers"], check=False, capture_output=True)
+
+
+def compose_cmd(ctl):
+    cp = ctl["compose"]
+    cmd = ["docker", "compose", "-p", cp["project"]]
+    for f in cp["files"]:
+        cmd += ["-f", f]
+    if cp.get("workdir"):
+        cmd += ["--project-directory", cp["workdir"]]
+    return cmd
+
+
+def app_start(ctl):
+    if ctl.get("type") == "systemd":
+        run(["systemctl", "daemon-reload"], check=False)
+        run(["systemctl", "start"] + ctl["units"], check=False)
+    elif ctl.get("type") == "docker":
+        if not shutil.which("docker"):
+            die("本机没有 Docker，先安装 Docker 再恢复")
+        for img in ctl.get("images", []):
+            if out(["docker", "image", "inspect", img["name"]]) or not img.get("digests"):
+                continue
+            # 用备份时的同一版本镜像
+            if run(["docker", "pull", img["digests"][0]], check=False).returncode == 0:
+                run(["docker", "tag", img["digests"][0], img["name"]], check=False)
+        if ctl.get("compose"):
+            run(compose_cmd(ctl) + ["up", "-d"], check=False)
+        else:
+            missing = [ct for ct in ctl["containers"] if not out(["docker", "inspect", ct])]
+            if missing:
+                warn(f"容器 {'、'.join(missing)} 需要按备份中的 meta/docker-<名称>.json 重新创建")
+            run(["docker", "start"] + [ct for ct in ctl["containers"] if ct not in missing], check=False)
+
+
+def app_check(ctl):
+    if ctl.get("type") == "none":
+        return True
+    time.sleep(8)
+    for _ in range(2):
+        ok = True
+        if ctl["type"] == "systemd":
+            for u in ctl["units"]:
+                if out(["systemctl", "is-active", u]).strip() != "active":
+                    ok = False
+        else:
+            for ct in ctl["containers"]:
+                if out(["docker", "inspect", "-f", "{{.State.Running}} {{.State.Restarting}}", ct]).strip() \
+                        != "true false":
+                    ok = False
+        if ok and ctl.get("check"):
+            try:
+                with urllib.request.urlopen(ctl["check"], timeout=10) as r:
+                    ok = r.status < 500
+            except urllib.error.HTTPError as e:
+                ok = e.code < 500
+            except Exception:  # noqa: BLE001
+                ok = False
+        if not ok:
+            return False
+        time.sleep(5)
+    return True
+
+
+def move(src, dst):
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    shutil.move(src, dst)
+
+
+def restore_app(c, snap, aid, yes):
+    r = restic(c, ["dump", snap["id"], f"{STAGE}/meta/selection.json"], check=False, capture_output=True)
+    if r.returncode != 0:
+        die("这份备份里没有应用信息")
+    meta = json.loads(r.stdout)
+    entry = meta["apps"].get(aid)
+    if not entry:
+        die(f"这份备份里没有 {aid}，包含：{'、'.join(meta['apps'])}")
+    app, keys = entry["app"], set(entry["keys"])
+    inc = [it for it in app["items"] if it["key"] in keys]
+    exc = [it for it in app["items"] if it["key"] not in keys and not it.get("unsupported")]
+    print(f"备份 {fmt_time(snap['ts'], c)} 包含：{'、'.join(it['label'].split('：')[0] for it in inc)}")
+    if exc:
+        print(f"不包含：{'、'.join(it['label'].split('：')[0] for it in exc)}"
+              f"{'（数据库中这部分恢复后为空）' if any(it.get('tables') for it in exc) else ''}")
+    if not yes and input("将停止服务并替换数据，继续？[y/N] ").strip().lower() != "y":
+        die("已取消")
+    paths = [p for it in inc for p in it["paths"]]
+    dbs = entry.get("dbs", [])
+    tmp = tempfile.mkdtemp(prefix="restore-", dir=CACHE)
+    args = ["restore", snap["id"], "--target", tmp]
+    for p in paths + [stage_db(d) for d in dbs]:
+        args += ["--include", p]
+    restic_ok(c, args)
+    # 先放目录和文件，再放数据库副本（数据库可能在目录里面）
+    sources = [(tmp + p, p) for p in paths if p not in dbs] + [(tmp + stage_db(d), d) for d in dbs]
+    targets = [p for p in paths if p not in dbs] + dbs
+    olds = targets + [f"{d}{x}" for d in dbs for x in ("-wal", "-shm", "-journal")]
+    ctl = app["control"]
+    before = f"/var/lib/bk/before-{aid}-{int(time.time())}"
+    moved, placed = [], []
+    with Lock(), NoInterrupt():
+        app_stop(ctl)
+        try:
+            for p in olds:
+                if os.path.lexists(p) and not any(p.startswith(m.rstrip("/") + "/") for m in moved):
+                    move(p, before + p)
+                    moved.append(p)
+            for src, dst in sources:
+                if os.path.lexists(src):
+                    move(src, dst)
+                    placed.append(dst)
+            app_start(ctl)
+            ok = app_check(ctl)
+        except Exception as e:  # noqa: BLE001
+            error(f"恢复出错：{e}")
+            ok = False
+        if not ok:
+            app_stop(ctl)
+            for p in reversed(placed):
+                if os.path.isdir(p) and not os.path.islink(p):
+                    shutil.rmtree(p, ignore_errors=True)
+                elif os.path.lexists(p):
+                    os.remove(p)
+            for p in moved:
+                move(before + p, p)
+            app_start(ctl)
+            shutil.rmtree(tmp, ignore_errors=True)
+            shutil.rmtree(before, ignore_errors=True)
+            die("恢复后检查未通过，已换回恢复前的数据")
+    shutil.rmtree(tmp, ignore_errors=True)
+    success(f"已恢复到 {fmt_time(snap['ts'], c)}，{aid} 运行正常")
+    if moved:
+        print(f"恢复前的数据保存在 {before}")
+
+
+# ---------- 安装与设置 ----------
+
+def write_timer(c):
+    with open(UNIT, "w") as f:
+        f.write("[Unit]\nDescription=bk 备份\nWants=network-online.target\nAfter=network-online.target\n\n"
+                f"[Service]\nType=oneshot\nExecStart={BIN} run --auto\nNice=10\nIOSchedulingClass=idle\n")
+    with open(TIMER, "w") as f:
+        f.write(f"[Unit]\nDescription=bk 每日备份\n\n[Timer]\nOnCalendar=*-*-* {c['time']}:00 {c['tz']}\n"
+                "Persistent=true\n\n[Install]\nWantedBy=timers.target\n")
+    run(["systemctl", "daemon-reload"])
+    run(["systemctl", "enable", "--now", "bk.timer"], capture_output=True)
+    run(["systemctl", "restart", "bk.timer"])
+
+
+def cmd_install(a):
+    need_root()
+    if not shutil.which("systemctl") or not os.path.exists("/etc/debian_version"):
+        die("只支持使用 systemd 的 Debian / Ubuntu")
+    if not re.match(r"^[a-z0-9][a-z0-9-]{0,23}$", a.name):
+        die("名称只能用小写字母、数字和 -，最长 24 位")
+    host, _, port = a.server.rpartition(":")
+    if not host or not port.isdigit():
+        die("总服务器地址格式为 地址:端口")
+    if not shutil.which("restic") or not shutil.which("sftp"):
+        env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+        apt = ["apt-get", "install", "-y", "restic", "openssh-client"]
+        if run(apt, check=False, env=env).returncode != 0:
+            run(["apt-get", "update"], env=env)
+            run(apt, env=env)
+    os.makedirs(CONF_DIR, mode=0o700, exist_ok=True)
+    os.makedirs(CACHE, mode=0o700, exist_ok=True)
+    src = os.path.realpath(sys.argv[0])
+    if src != BIN:
+        shutil.copy2(src, BIN)
+        os.chmod(BIN, 0o755)
+    old = load(CONF, {})
+    c = {"name": a.name, "host": host, "port": int(port), "time": old.get("time", "03:00"),
+         "tz": old.get("tz", "Asia/Shanghai")}
+    save(CONF, c)
+    if not os.path.exists(KEY):
+        run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"bk@{a.name}", "-f", KEY])
+    keys = out(["ssh-keyscan", "-p", port, "-t", "ed25519", "-T", "10", host])
+    if not keys.strip():
+        die(f"连不上总服务器 {host}:{port}")
+    with open(KNOWN, "w") as f:
+        f.write(keys)
+    fp = out(["ssh-keygen", "-lf", KNOWN]).split()
+    print(f"总服务器指纹：{fp[1] if len(fp) > 1 else '未知'}")
+    with open(f"{KEY}.pub") as f:
+        pub = f.read().strip()
+    print(f"\n在总服务器上运行：\n\n  bk-server add {a.name} {pub}\n")
+    if sys.stdin.isatty():
+        input("运行后按回车继续：")
+        cmd_connect(a)
+    else:
+        print("然后在本机运行：bk connect")
+
+
+def cmd_connect(a):
+    need_root()
+    c = conf()
+    os.makedirs(CACHE, mode=0o700, exist_ok=True)
+    local = f"{CACHE}/schedule.json"
+    r = sftp(c, [f"get /schedule.json {local}"])
+    if r.returncode != 0:
+        die("总服务器拒绝连接，确认已在总服务器运行 bk-server add")
+    sch = load(local, {})
+    os.remove(local)
+    c["time"], c["tz"] = sch.get("time", c["time"]), sch.get("tz", c["tz"])
+    save(CONF, c)
+    exists = sftp(c, ["ls /repo/config"]).returncode == 0
+    if not exists:
+        pw = secrets.token_urlsafe(24)
+        fd = os.open(PASS, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(pw + "\n")
+        restic_ok(c, ["init"])
+        if sys.stdin.isatty():
+            print(f"\n恢复密码（只显示这一次，请存进密码管理器）：\n\n  {pw}\n")
+        else:
+            print("备份仓库已创建，运行 bk key 查看恢复密码并存进密码管理器")
+    elif not (os.path.exists(PASS) and restic(c, ["cat", "config"], check=False,
+                                              capture_output=True).returncode == 0):
+        pw = os.environ.get("BK_PASSWORD") or getpass.getpass("这台机器已有备份，输入恢复密码：")
+        fd = os.open(PASS, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(pw.strip() + "\n")
+        if restic(c, ["cat", "config"], check=False, capture_output=True).returncode != 0:
+            os.remove(PASS)
+            die("恢复密码不对")
+    write_timer(c)
+    success(f"已连接，每天 {c['time']}（{c['tz']}）备份")
+
+
+def cmd_time(a):
+    need_root()
+    c = conf()
+    if not re.match(r"^([01]\d|2[0-3]):[0-5]\d$", a.time):
+        die("时间格式为 HH:MM")
+    c["time"] = a.time
+    save(CONF, c)
+    write_timer(c)
+    success(f"已改为每天 {a.time}（{c['tz']}）")
+
+
+def cmd_key(a):
+    need_root()
+    with open(PASS) as f:
+        print(f.read().strip())
+
+
+def cmd_show(a):
+    need_root()
+    sel = selection()
+    plan = build_plan(sel, discover())
+    if a.app:
+        plan["apps"] = {k: v for k, v in plan["apps"].items() if k == a.app}
+        if not plan["apps"]:
+            die(f"{a.app} 不在备份里")
+    show_plan(plan)
+
+
+def cmd_status(a):
+    need_root()
+    c = conf()
+    sel = selection()
+    st = load(STATE, {})
+    print(f"本机 {c['name']}，总服务器 {c['host']}:{c['port']}，每天 {c['time']}（{c['tz']}）")
+    print(f"备份应用：{'、'.join(sel['apps']) or '无'}" + (f"，路径 {len(sel['paths'])} 个" if sel["paths"] else ""))
+    last = st.get("last")
+    if last:
+        res = {"ok": "成功", "fail": f"失败：{last.get('error')}", "empty": "未选择内容"}.get(last["status"])
+        print(f"上次备份：{fmt_time(last['start'], c)} {res}")
+    nxt = out(["systemctl", "show", "-p", "NextElapseUSecRealtime", "--value", "bk.timer"]).strip()
+    if nxt:
+        print(f"下次备份：{nxt}")
+
+
+def cmd_uninstall(a):
+    need_root()
+    run(["systemctl", "disable", "--now", "bk.timer"], check=False, capture_output=True)
+    for f in (UNIT, TIMER, BIN):
+        if os.path.exists(f):
+            os.remove(f)
+    run(["systemctl", "daemon-reload"], check=False)
+    shutil.rmtree(CACHE, ignore_errors=True)
+    if sys.stdin.isatty() and input("同时删除 /etc/bk（含恢复密码和选择记录）？[y/N] ").strip().lower() == "y":
+        shutil.rmtree(CONF_DIR, ignore_errors=True)
+        shutil.rmtree(os.path.dirname(STATE), ignore_errors=True)
+    success("bk 已卸载，总服务器上的备份保留")
+
+
+# ---------- 更新 ----------
+
+def version_tuple(v):
+    return tuple(int(x) for x in v.split("."))
+
+
+def self_update(url, target, label):
+    need_root()
+    try:
+        with urllib.request.urlopen(url, timeout=30) as r:
+            data = r.read()
+        text = data.decode()
+        import ast
+        ast.parse(text)
+    except Exception as e:  # noqa: BLE001
+        die(f"下载或校验失败：{e}")
+    m = re.search(r'^VERSION = "([0-9.]+)"$', text, re.M)
+    if not m or not text.startswith("#!/usr/bin/env python3"):
+        die("下载的文件不是有效的脚本")
+    new = m.group(1)
+    if version_tuple(new) < version_tuple(VERSION):
+        die(f"拒绝从 v{VERSION} 降级到 v{new}")
+    if os.path.exists(target):
+        with open(target, "rb") as f:
+            if f.read() == data:
+                success(f"已是最新 v{VERSION}")
+                return
+    tmp = f"{target}.update"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, target)
+    success(f"{label} 已更新到 v{new}")
+
+
+def cmd_update(a):
+    self_update(SOURCE_URL, BIN, "bk")
+
+
+# ---------- 菜单 ----------
+
+COLOR = sys.stdout.isatty() and "NO_COLOR" not in os.environ and os.environ.get("TERM", "") not in ("", "dumb")
+
+
+def color(code, text):
+    return f"\033[{code}m{text}\033[0m" if COLOR and code else text
+
+
+def heading(text):
+    print("\n" + color("1;36", text))
+
+
+def rule():
+    print(color("36", "-" * 32))
+
+
+def option(n, text, tone=None):
+    print(f"  {color('36', f'{n:>2}.')} {color(tone, text)}")
+
+
+def ask(prompt):
+    try:
+        return input(prompt).replace("\r", "").strip()
+    except EOFError:
+        return None
+
+
+def pause():
+    ask("\n按回车返回… ")
+
+
+def call(fn, **kw):
+    fn(argparse.Namespace(**kw))
+
+
+def menu_action(label, fn):
+    """菜单操作失败时提示后回到菜单。"""
+    try:
+        fn()
+    except SystemExit:
+        pass  # 错误已由 die 输出
+    except KeyboardInterrupt:
+        print()
+    except Exception as e:  # noqa: BLE001
+        error(f"{label}未完成：{e}")
+
+
+def pick(rows, prompt):
+    """rows: [(值, 显示文字)]。返回所选值，也接受直接输入的文字。"""
+    for i, (_, text) in enumerate(rows, 1):
+        print(f"  {color('36', f'{i:>2}.')} {text}")
+    v = ask(prompt)
+    if not v:
+        return None
+    if v.isdigit() and 1 <= int(v) <= len(rows):
+        return rows[int(v) - 1][0]
+    return v
+
+
+def menu_install():
+    name = ask("本机名称：")
+    if not name:
+        return
+    server = ask("总服务器地址:端口：")
+    if server:
+        call(cmd_install, name=name, server=server)
+
+
+def menu_add():
+    apps, sel = discover(), selection()
+    rows = [(n, f"{n:<16}{'已备份' if n in sel['apps'] else '未备份':<6}{apps[n]['where']}") for n in sorted(apps)]
+    target = pick(rows, "选择应用，或输入路径：")
+    if target:
+        call(cmd_add, target=target, yes=False)
+
+
+def menu_remove():
+    sel = selection()
+    rows = [(n, n) for n in sel["apps"]] + [(p, p) for p in sel["paths"]]
+    if not rows:
+        print("还没有备份内容")
+        return
+    target = pick(rows, "选择不再备份的项目：")
+    if target:
+        call(cmd_remove, target=target)
+
+
+def menu_restore_app():
+    sel = selection()
+    rows = [(n, n) for n in sel["apps"]]
+    if not rows:
+        print("还没有备份应用")
+        return
+    target = pick(rows, "选择要恢复的应用：")
+    if target:
+        call(cmd_restore, app=target, at=None, path=None, yes=False)
+
+
+def menu_time():
+    t = ask("每天备份时间（HH:MM）：")
+    if t:
+        call(cmd_time, time=t)
+
+
+def menu():
+    need_root()
+    while True:
+        c = load(CONF, None)
+        heading(f"本机备份 · {c['name']}" if c else "本机备份")
+        if c:
+            print(f"总服务器 {c['host']}:{c['port']} · 每天 {c['time']}（{c['tz']}）")
+            last = load(STATE, {}).get("last")
+            if last:
+                res = {"ok": ("成功", "32"), "fail": (f"失败：{last.get('error')}", "31"),
+                       "empty": ("未选择内容", "33")}.get(last["status"], ("未知", "33"))
+                print(f"上次备份 {fmt_time(last['start'], c)} " + color(res[1], res[0]))
+        rule()
+        if not c:
+            items = [("接入总服务器", menu_install)]
+        elif not os.path.exists(PASS):
+            items = [("连接总服务器", lambda: call(cmd_connect)), ("重新接入", menu_install)]
+        else:
+            items = [("查看应用", lambda: call(cmd_scan)),
+                     ("加入或调整备份", menu_add),
+                     ("不再备份", menu_remove),
+                     ("查看备份内容", lambda: call(cmd_run, dry=True, auto=False)),
+                     ("立即备份", lambda: call(cmd_run, dry=False, auto=False)),
+                     ("历史备份", lambda: call(cmd_history)),
+                     ("恢复文件", lambda: call(cmd_restore, app=None, at=None, path=None, yes=False)),
+                     ("恢复应用", menu_restore_app),
+                     ("修改备份时间", menu_time),
+                     ("查看恢复密码", lambda: call(cmd_key))]
+        items += [("在线更新 bk", lambda: call(cmd_update)), ("卸载 bk", None)]
+        for i, (text, _) in enumerate(items, 1):
+            option(i, text, "31" if text == "卸载 bk" else None)
+        print()
+        option(0, "返回备份" if os.environ.get("VT_BK_FROM_TOOLBOX") == "1" else "退出")
+        print()
+        ch = ask("请选择编号： ")
+        if ch is None or ch == "0":
+            return
+        if not ch.isdigit() or not 1 <= int(ch) <= len(items):
+            warn("无效选项，请按菜单输入编号。")
+            continue
+        text, fn = items[int(ch) - 1]
+        if fn is None:
+            if ask("卸载 bk？[y/N] ") in ("y", "Y"):
+                menu_action(text, lambda: call(cmd_uninstall))
+                return
+            continue
+        menu_action(text, fn)
+        pause()
+
+
+def main():
+    if len(sys.argv) == 1:
+        try:
+            return menu()
+        except KeyboardInterrupt:
+            print()
+            return
+    p = argparse.ArgumentParser(prog="bk", description="按应用挑选内容，每天加密备份到总服务器")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("install", help="安装并接入总服务器")
+    s.add_argument("name")
+    s.add_argument("server", help="地址:端口")
+    s.set_defaults(fn=cmd_install)
+    sub.add_parser("connect", help="连接总服务器、创建或接回备份仓库").set_defaults(fn=cmd_connect)
+    sub.add_parser("scan", help="查看本机应用").set_defaults(fn=cmd_scan)
+    for name, hlp in (("add", "加入备份并勾选内容"), ("edit", "重新勾选")):
+        s = sub.add_parser(name, help=hlp)
+        s.add_argument("target", help="应用名或路径")
+        s.add_argument("--yes", action="store_true", help="使用默认勾选")
+        s.set_defaults(fn=cmd_add)
+    s = sub.add_parser("remove", help="不再备份")
+    s.add_argument("target")
+    s.set_defaults(fn=cmd_remove)
+    s = sub.add_parser("ignore", help="忽略应用，不再提醒")
+    s.add_argument("target")
+    s.set_defaults(fn=cmd_ignore)
+    s = sub.add_parser("show", help="查看备份内容")
+    s.add_argument("app", nargs="?")
+    s.set_defaults(fn=cmd_show)
+    s = sub.add_parser("run", help="立即备份")
+    s.add_argument("--dry", action="store_true", help="只列出内容，不备份")
+    s.add_argument("--auto", action="store_true", help=argparse.SUPPRESS)
+    s.set_defaults(fn=cmd_run)
+    sub.add_parser("history", help="历史备份").set_defaults(fn=cmd_history)
+    s = sub.add_parser("restore", help="恢复文件或应用")
+    s.add_argument("app", nargs="?")
+    s.add_argument("--at", help="备份编号或 ID，默认交互选择")
+    s.add_argument("--path", help="只恢复这个路径（恢复文件时）")
+    s.add_argument("--yes", action="store_true")
+    s.set_defaults(fn=cmd_restore)
+    s = sub.add_parser("time", help="修改每天备份时间")
+    s.add_argument("time", help="HH:MM")
+    s.set_defaults(fn=cmd_time)
+    sub.add_parser("key", help="查看恢复密码").set_defaults(fn=cmd_key)
+    sub.add_parser("status", help="查看状态").set_defaults(fn=cmd_status)
+    sub.add_parser("update", help="在线更新").set_defaults(fn=cmd_update)
+    sub.add_parser("uninstall", help="卸载").set_defaults(fn=cmd_uninstall)
+    sub.add_parser("version").set_defaults(fn=lambda a: print(VERSION))
+    a = p.parse_args()
+    try:
+        a.fn(a)
+    except KeyboardInterrupt:
+        print()
+        sys.exit(130)
+    except Exception as e:  # noqa: BLE001
+        die(f"{a.cmd} 未完成：{e}")
+
+
+if __name__ == "__main__":
+    main()
