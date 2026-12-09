@@ -1430,7 +1430,17 @@ def restore_files(c, snap, path):
     if not os.path.isdir(target) or not os.listdir(target):
         shutil.rmtree(target, ignore_errors=True)
         die(f"这份备份里没有 {path}" if path else "这份备份是空的")
-    success(f"已恢复到 {target}")
+    success(f"已取回到 {target}，现有文件没有改动")
+    if path:
+        src = target + path
+        hint = (f"cp -a {shlex.quote(src)} {shlex.quote(path)}" if os.path.isfile(src)
+                else f"cp -a {shlex.quote(src)}/<文件> {shlex.quote(path)}/")
+        print(f"  取回的内容在 {src}")
+    else:
+        hint = f"cp -a {target}/<原路径> <原路径>"
+        print(f"  目录结构与原位置相同，原来的 /a/b 在 {target}/a/b")
+    print(f"  对比后把需要的文件复制回原位置，例如：{hint}")
+    print(f"  用完删除：rm -rf {target}")
 
 
 def app_stop(ctl):
@@ -2231,7 +2241,7 @@ def menu_restore():
     rows += [(n, f"服务 {n}") for n in sorted(meta["apps"]) if n != "paths"]
     if "paths" in meta["apps"]:
         rows.append(("paths", "单独备份的路径，放回原位置"))
-    rows.append(("\0files", "部分文件，恢复到 /root/bk-restore-<时间>/，不覆盖现有文件"))
+    rows.append(("\0files", "部分文件，取回到 /root/bk-restore-<时间>/，不改动现有文件"))
     v = pick(rows, "恢复什么")
     if v == "\0all":
         restore_all(c, snap, meta)
