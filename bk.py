@@ -856,6 +856,7 @@ def cmd_ignore(a):
 def build_plan(sel, apps):
     """根据选择和当前发现结果，得出要备份的路径、排除项和数据库副本。"""
     plan = {"include": [], "exclude": set(), "dbs": {}, "warnings": [], "apps": {}}
+    drop = {}  # 数据库 -> 要从副本中清空的表（只对确实备份的数据库生效）
     for aid, entry in sel["apps"].items():
         app = apps.get(aid)
         if not app:
@@ -864,7 +865,6 @@ def build_plan(sel, apps):
         else:
             entry["app"] = app
         keys = set(entry["keys"])
-        drop = {}
         for it in app["items"]:
             if it.get("unsupported"):
                 continue
@@ -878,8 +878,6 @@ def build_plan(sel, apps):
                 plan["exclude"].update(it["paths"])
                 for db, tables in (it.get("tables") or {}).items():
                     drop.setdefault(db, set()).update(tables)
-        for db, tables in drop.items():
-            plan["dbs"].setdefault(db, set()).update(tables)
         plan["apps"][aid] = {"app": app, "keys": sorted(keys)}
     for p in sel["paths"]:
         if os.path.lexists(p):
@@ -911,6 +909,12 @@ def build_plan(sel, apps):
                 if n > WALK_LIMIT:
                     break
     plan["include"] = sorted(set(plan["include"]))
+    for db, tables in drop.items():
+        if db in plan["dbs"]:
+            plan["dbs"][db].update(tables)
+    # 其他应用明确要备份的路径，不能被这里没勾选的上级目录排除掉
+    plan["exclude"] = {x for x in plan["exclude"]
+                       if not any(i == x or i.startswith(x.rstrip("/") + "/") for i in plan["include"])}
     for db in plan["dbs"]:
         plan["exclude"].update({db, f"{db}-wal", f"{db}-shm", f"{db}-journal"})
     return plan
@@ -984,6 +988,8 @@ def send_info(c):
 def cmd_run(a):
     need_root()
     c = conf()
+    if not a.auto and os.path.exists(PASS):
+        ensure_timer(c)
     with Lock():
         start = int(time.time())
         r = {"name": c["name"], "label": c.get("label", c["name"]), "start": start, "time": c["time"], "version": VERSION, "warnings": []}
@@ -1125,10 +1131,12 @@ def show_plan(plan):
 
 
 def dry_run(c, plan):
-    total = size_of(plan["include"]) - size_of([p for p in plan["exclude"] if os.path.exists(p)
-                                               and any(p.startswith(i.rstrip('/') + '/') or p == i
-                                                       for i in plan["include"])])
-    print(f"\n合计约 {fmt_size(max(total, 0))}（数据库按原文件大小估算）")
+    excluded = [p for p in plan["exclude"] if os.path.exists(p)
+                and any(p.startswith(i.rstrip("/") + "/") or p == i for i in plan["include"])]
+    # 数据库原文件被排除、改备份导出副本，按原文件大小补回（裁剪的表会让实际更小）
+    dbs = sum(os.path.getsize(d) for d in plan["dbs"] if os.path.exists(d))
+    total = max(size_of(plan["include"]) - size_of(excluded), 0) + dbs
+    print(f"\n合计约 {fmt_size(total)}（数据库按原文件大小估算，清空的表会让实际更小）")
 
 
 # ---------- 历史与恢复 ----------
@@ -1198,7 +1206,7 @@ def restore_files(c, snap, path):
     if path:
         path = os.path.realpath(path)
         # 数据库备份的是导出副本，存放在 stage/db 下，一并取回
-        args += ["--include", path, "--include", stage_db(path)]
+        args += ["--include", restic_pattern(path), "--include", restic_pattern(stage_db(path))]
     restic_ok(c, args)
     staged = target + STAGE
     if os.path.isdir(f"{staged}/db"):
@@ -1339,7 +1347,7 @@ def restore_app(c, snap, aid, yes):
     tmp = tempfile.mkdtemp(prefix="restore-", dir=CACHE)
     args = ["restore", snap["id"], "--target", tmp]
     for p in paths + [stage_db(d) for d in dbs]:
-        args += ["--include", p]
+        args += ["--include", restic_pattern(p)]
     restic_ok(c, args)
     # 先放目录和文件，再放数据库副本（数据库可能在目录里面）
     sources = [(tmp + p, p) for p in paths if p not in dbs] + [(tmp + stage_db(d), d) for d in dbs]
@@ -1361,8 +1369,9 @@ def restore_app(c, snap, aid, yes):
                     placed.append(dst)
             app_start(ctl)
             ok = app_check(ctl)
-        except Exception as e:  # noqa: BLE001
-            error(f"恢复出错：{e}")
+        except (Exception, SystemExit) as e:  # noqa: BLE001 任何失败都要换回
+            if not isinstance(e, SystemExit):
+                error(f"恢复出错：{e}")
             ok = False
         if not ok:
             app_stop(ctl)
@@ -1373,7 +1382,10 @@ def restore_app(c, snap, aid, yes):
                     os.remove(p)
             for p in moved:
                 move(before + p, p)
-            app_start(ctl)
+            try:
+                app_start(ctl)
+            except SystemExit:
+                pass
             shutil.rmtree(tmp, ignore_errors=True)
             shutil.rmtree(before, ignore_errors=True)
             die("恢复后检查未通过，已换回恢复前的数据")
@@ -1385,13 +1397,36 @@ def restore_app(c, snap, aid, yes):
 
 # ---------- 安装与设置 ----------
 
+def unit_texts(c):
+    # 超时后 systemd 结束本次备份，第二天照常运行，不会一直卡住
+    service = ("[Unit]\nDescription=bk 备份\nWants=network-online.target\nAfter=network-online.target\n\n"
+               f"[Service]\nType=oneshot\nExecStart={BIN} run --auto\nTimeoutStartSec=6h\nNice=10\n"
+               "IOSchedulingClass=idle\n")
+    timer = (f"[Unit]\nDescription=bk 每日备份\n\n[Timer]\nOnCalendar=*-*-* {c['time']}:00 {c['tz']}\n"
+             "Persistent=true\n\n[Install]\nWantedBy=timers.target\n")
+    return service, timer
+
+
+def ensure_timer(c):
+    """更新 bk 后定时器写法可能变化，内容不同时重写。"""
+    want = unit_texts(c)
+    have = []
+    for f in (UNIT, TIMER):
+        try:
+            with open(f) as fh:
+                have.append(fh.read())
+        except OSError:
+            have.append("")
+    if tuple(have) != want:
+        write_timer(c)
+
+
 def write_timer(c):
+    service, timer = unit_texts(c)
     with open(UNIT, "w") as f:
-        f.write("[Unit]\nDescription=bk 备份\nWants=network-online.target\nAfter=network-online.target\n\n"
-                f"[Service]\nType=oneshot\nExecStart={BIN} run --auto\nNice=10\nIOSchedulingClass=idle\n")
+        f.write(service)
     with open(TIMER, "w") as f:
-        f.write(f"[Unit]\nDescription=bk 每日备份\n\n[Timer]\nOnCalendar=*-*-* {c['time']}:00 {c['tz']}\n"
-                "Persistent=true\n\n[Install]\nWantedBy=timers.target\n")
+        f.write(timer)
     run(["systemctl", "daemon-reload"])
     run(["systemctl", "enable", "--now", "bk.timer"], capture_output=True)
     run(["systemctl", "restart", "bk.timer"])
@@ -1823,6 +1858,9 @@ def menu_settings():
 
 def menu():
     need_root()
+    c = load(CONF, None)
+    if c and os.path.exists(PASS):
+        ensure_timer(c)
     while True:
         c = load(CONF, None)
         heading(f"本机备份 · {c.get('label', c['name'])}" if c else "本机备份")
