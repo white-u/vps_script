@@ -276,17 +276,20 @@ class NoInterrupt:
 
 # ---------- 总服务器连接 ----------
 
+def ssh_opts(c):
+    # IPQoS=none：有些线路会丢弃 ssh 默认带 QoS（DSCP）标记的数据包，表现为连接超时
+    return ["-i", KEY, "-o", f"UserKnownHostsFile={KNOWN}", "-o", "StrictHostKeyChecking=yes",
+            "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", "-o", "IPQoS=none"]
+
+
 def ssh_sftp_cmd(c):
     """restic 用的 ssh 命令：选项和 -s 必须放在目标地址之前。"""
-    return ["ssh", "-i", KEY, "-p", str(c["port"]), "-o", f"UserKnownHostsFile={KNOWN}",
-            "-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20",
-            "-o", "ServerAliveInterval=30", "-s", f"bk-{c['name']}@{c['host']}", "sftp"]
+    return ["ssh", "-p", str(c["port"])] + ssh_opts(c) + ["-o", "ServerAliveInterval=30", "-s",
+                                                        f"bk-{c['name']}@{c['host']}", "sftp"]
 
 
 def sftp(c, commands):
-    cmd = ["sftp", "-q", "-b", "-", "-i", KEY, "-P", str(c["port"]), "-o", f"UserKnownHostsFile={KNOWN}",
-           "-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20",
-           f"bk-{c['name']}@{c['host']}"]
+    cmd = ["sftp", "-q", "-b", "-", "-P", str(c["port"])] + ssh_opts(c) + [f"bk-{c['name']}@{c['host']}"]
     return run(cmd, check=False, input="\n".join(commands) + "\n", capture_output=True)
 
 
