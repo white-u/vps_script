@@ -45,8 +45,8 @@ SEL_LOCK = "/run/bk-selection.lock"
 BIN = "/usr/local/bin/bk"
 UNIT = "/etc/systemd/system/bk.service"
 TIMER = "/etc/systemd/system/bk.timer"
-KEEP = ["--keep-daily", "7", "--keep-weekly", "4", "--keep-monthly", "6"]
-KEEP_BEFORE = 7  # 恢复前被替换下来的数据保留天数
+# 只保留最近 7 天（相对最新一次备份计算，备份长期失败时不会把旧备份清空）
+KEEP = ["--keep-within", "7d"]
 BIG = 500 * 1024 * 1024
 WALK_LIMIT = 20000
 
@@ -1169,8 +1169,6 @@ def cmd_run(a):
     if not a.auto and os.path.exists(PASS):
         ensure_timer(c)
     with Lock():
-        if not a.dry:
-            clean_befores()
         start = int(time.time())
         r = {"name": c["name"], "label": c.get("label", c["name"]), "start": start, "time": c["time"], "version": VERSION, "warnings": []}
         manual = not a.auto
@@ -1276,9 +1274,8 @@ def backup(c, plan, sel, manual=False):
     elif rc != 0 or not summary:
         raise RuntimeError(friendly(err, "restic 备份失败"))
     # 按整台机器统一保留；默认按路径分组，调整备份内容后旧备份会各自保留
-    forget = ["forget", "--host", c["name"], "--tag", "bk", "--group-by", "host"] + KEEP
-    if dt.date.today().weekday() == 6:
-        forget.append("--prune")
+    # 过期的立即删除并回收空间；按整台机器统一计算（默认按路径分组，调整备份内容后旧备份会各自保留）
+    forget = ["forget", "--host", c["name"], "--tag", "bk", "--group-by", "host", "--prune"] + KEEP
     fr = restic(c, forget + ["--quiet"], check=False, capture_output=True)
     if fr.returncode != 0:
         warnings.append("清理旧备份失败：" + (fr.stderr.strip().splitlines() or [""])[-1])
@@ -1337,24 +1334,15 @@ def snap_time(ts, c):
 
 
 def print_snapshots(c, snaps, numbered):
-    """分“最近 7 天 / 更早”两段，每条显示时间、手动或定时、大小和包含的服务。"""
-    recent = time.time() - 7 * 86400
-    groups = (("最近 7 天", [s for s in snaps if s["ts"] >= recent]),
-              ("更早（每周、每月各留一份）", [s for s in snaps if s["ts"] < recent]))
+    """每条显示时间、手动或定时、大小和包含的服务。"""
     tw = max(width(snap_time(s["ts"], c)) for s in snaps) + 1  # 跨年时带年份，列宽随之调整
-    i = 0
-    for title, group in groups:
-        if not group:
-            continue
-        print(f"{title} · {len(group)}")
-        for s in group:
-            i += 1
-            tags = s.get("tags") or []
-            names = [t[4:] for t in tags if t.startswith("app:")] + (["路径"] if "paths" in tags else [])
-            sm = s.get("summary") or {}
-            num = color("36", f"{i:>2}.") if numbered else f"{i:>2} "
-            print(f"  {num} {pad(snap_time(s['ts'], c), tw)}{pad('手动' if 'manual' in tags else '', 5)}"
-                  f"{pad(fmt_size(sm.get('total_bytes_processed')), 10)}{short_names(names)}".rstrip())
+    for i, s in enumerate(snaps, 1):
+        tags = s.get("tags") or []
+        names = [t[4:] for t in tags if t.startswith("app:")] + (["路径"] if "paths" in tags else [])
+        sm = s.get("summary") or {}
+        num = color("36", f"{i:>2}.") if numbered else f"{i:>2} "
+        print(f"  {num} {pad(snap_time(s['ts'], c), tw)}{pad('手动' if 'manual' in tags else '', 5)}"
+              f"{pad(fmt_size(sm.get('total_bytes_processed')), 10)}{short_names(names)}".rstrip())
 
 
 def cmd_history(a):
@@ -1614,9 +1602,8 @@ def restore_app(c, snap, aid, yes, meta=None):
             shutil.rmtree(before, ignore_errors=True)
             die("恢复后检查未通过，已换回恢复前的数据")
     shutil.rmtree(tmp, ignore_errors=True)
+    shutil.rmtree(before, ignore_errors=True)  # 恢复成功，替换下来的旧数据不再保留
     success(f"已恢复到 {fmt_time(snap['ts'], c)}，{aid} 运行正常")
-    if moved:
-        print(f"恢复前的数据保存在 {before}，{KEEP_BEFORE} 天后自动删除")
 
 
 def app_needs(app):
@@ -1660,15 +1647,6 @@ def restore_all(c, snap, meta=None):
     if ok:
         success(f"已恢复 {len(ok)} 项：{'、'.join(label[n] for n in ok)}")
 
-
-def clean_befores():
-    """恢复前的旧数据保留 KEEP_BEFORE 天。"""
-    state_dir = os.path.dirname(STATE)
-    limit = time.time() - KEEP_BEFORE * 86400
-    for d in os.listdir(state_dir) if os.path.isdir(state_dir) else []:
-        m = re.fullmatch(r"before-.+-(\d+)", d)
-        if m and int(m.group(1)) < limit:
-            shutil.rmtree(os.path.join(state_dir, d), ignore_errors=True)
 
 
 # ---------- 安装与设置 ----------
