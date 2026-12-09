@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 from zoneinfo import ZoneInfo
@@ -351,111 +352,249 @@ def display(name, info):
     return label if label and label != name else name
 
 
-def receipt_text(name, r):
-    if r.get("status") == "empty":
-        lines = [f"⚠️ {name} 还没有选择备份内容，运行 bk scan 和 bk add"]
-    elif r.get("status") == "ok":
-        lines = [f"✅ {name} 备份成功 {fmt_time(r['end'])}，用时 {r['end'] - r['start']} 秒，"
-                 f"新增 {fmt_size(r.get('added', 0))}"]
+def full_name(name, info):
+    shown = display(name, info)
+    return f"{shown}（{name}）" if shown != name else name
+
+
+def err_key(text):
+    """同一类失败只通知一次：取中文说明部分（原文里常带时间、地址等变化的内容）。"""
+    return re.split(r"[（(]", str(text or ""), maxsplit=1)[0].strip()[:60]
+
+
+def short_names(names, n=3):
+    names = list(names)
+    return "、".join(names[:n]) + (f" 等 {len(names)} 个" if len(names) > n else "")
+
+
+PROBLEM_TITLES = {"empty": "未选择备份内容", "new": "新服务", "missing": "本机找不到",
+                  "path": "路径不存在", "warn": "备份警告"}
+PROBLEM_COUNTS = {"new": "个新服务", "missing": "个服务找不到", "path": "个路径不存在", "warn": "个备份警告"}
+
+
+def by_type(items):
+    groups = {}
+    for x in items:
+        groups.setdefault(x.get("type", "warn"), []).append(x)
+    return {t: groups[t] for t in PROBLEM_TITLES if t in groups}
+
+
+def problems_summary(items):
+    groups = by_type(items)
+    if "empty" in groups:
+        return "还没有选择备份内容"
+    return "待处理：" + "、".join(f"{len(xs)} {PROBLEM_COUNTS[t]}" for t, xs in groups.items())
+
+
+def problem_lines(items):
+    """Telegram 里新问题的说明，同类合并成一行。"""
+    lines = []
+    for t, xs in by_type(items).items():
+        names = [x.get("name", "") for x in xs]
+        if t == "empty":
+            lines.append("⚠️ 还没有选择备份内容，在这台机器运行 bk 选择")
+        elif t == "new":
+            lines.append(f"🆕 发现 {len(xs)} 个未备份的服务：{short_names(names)}")
+        elif t == "missing":
+            lines.append(f"⚠️ 本机找不到 {len(xs)} 个服务：{short_names(names)}")
+        elif t == "path":
+            lines.append(f"⚠️ {len(xs)} 个路径不存在：{short_names(names)}")
+        else:
+            lines += [f"⚠️ {n}" for n in names]
+    return lines
+
+
+def overdue_due(s, info, c, now):
+    """超时未收到备份时返回计划时间，否则返回 None。"""
+    last = s.get("last")
+    if not last:
+        return None
+    due = last_due(info["time"], now)
+    if last["start"] < due - 600 and now > due + c["late"] * 60:
+        return due
+    return None
+
+
+def host_issues(name, info, s, c, now):
+    """这台机器当前的问题，按严重程度排序：[(颜色, 文字)]。"""
+    issues = []
+    f = s.get("fail")
+    if f:
+        reason = clip(err_key(f.get("error")) or "未知错误", 24)
+        issues.append(("31", f"备份失败：{reason}，连续 {f.get('count', 1)} 次"))
+    if not s.get("last"):
+        issues.append(("33", "还没有收到备份"))
+    elif overdue_due(s, info, c, now):
+        hours = (now - s["last"]["start"]) // 3600
+        paused = "，已暂停提醒" if s.get("paused_until", 0) > now else ""
+        issues.append(("33", f"超过 {hours} 小时没有收到备份{paused}"))
+    probs = list(s.get("problems", {}).values())
+    if probs:
+        issues.append(("33", problems_summary(probs)))
+    return issues
+
+
+def read_receipts(c, name):
+    status_dir = os.path.join(c["root"], name, "status")
+    if not os.path.isdir(status_dir):
+        return
+    for f in sorted(f for f in os.listdir(status_dir) if f.startswith("receipt-") and f.endswith(".json")):
+        p = os.path.join(status_dir, f)
+        try:
+            with open(p) as fh:
+                r = json.load(fh)
+            if not isinstance(r, dict) or not isinstance(r.get("start"), int):
+                r = None
+        except (ValueError, OSError):
+            r = None
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+        if r:
+            yield r
+
+
+def apply_receipt(s, info, r):
+    """把回执合并进这台机器的状态，返回 (新问题说明, 恢复说明, 新问题数)。"""
+    lines, recovered, count = [], [], 0
+    info_only = r.get("status") == "info"
+    if "problems" in r or not info_only:
+        cur = {}
+        for x in r.get("problems") or []:
+            if isinstance(x, dict) and x.get("key"):
+                cur[str(x["key"])] = {k: str(x.get(k) or "")[:200] for k in ("key", "type", "name", "detail")}
+        old = s.get("problems", {})
+        if info_only:  # 修改选择时只同步待处理项，备份警告等下次备份再更新
+            cur.update({k: v for k, v in old.items() if v.get("type") == "warn"})
+        else:
+            for w in r.get("warnings") or []:
+                k = "warn:" + err_key(w)
+                cur[k] = {"key": k, "type": "warn", "name": str(w)[:200], "detail": ""}
+        for k, x in cur.items():
+            x["since"] = old.get(k, {}).get("since", r["start"])
+        new = [x for k, x in cur.items() if k not in old]
+        s["problems"] = cur
+        if not info_only:  # 在机器上调整选择时用户就在现场，不再通知
+            lines += problem_lines(new)
+            count += len(new)
+    if info_only:
+        return lines, recovered, count
+    s["last"] = {k: r.get(k) for k in ("start", "end", "status", "error", "added", "snapshot", "time", "version")}
+    if isinstance(r.get("apps"), list):
+        s["apps"] = [str(x)[:40] for x in r["apps"]][:100]
+        s["paths"] = int(r.get("paths") or 0)
+    if s.pop("overdue", None):
+        recovered.append("重新收到备份")
+    if r.get("status") == "fail":
+        k, f = err_key(r.get("error")), s.get("fail")
+        if not f or f.get("key") != k:
+            lines.insert(0, f"❌ 备份失败：{r.get('error') or '未知错误'}")
+            count += 1
+        s["fail"] = {"key": k, "since": (f or {}).get("since", r["start"]),
+                     "count": (f or {}).get("count", 0) + 1, "error": str(r.get("error") or "")[:300]}
     else:
-        lines = [f"❌ {name} 备份失败 {fmt_time(r.get('end', r['start']))}：{r.get('error', '未知错误')}"]
-    for w in r.get("warnings", []):
-        lines.append(f"⚠️ {w}")
-    for app in r.get("new_apps", []):
-        lines.append(f"🆕 发现 {app}，未备份。需要时运行 bk add {app}")
-    return "\n".join(lines)
+        if r.get("status") == "ok":
+            s["last_ok"] = r.get("end") or r["start"]
+        f = s.pop("fail", None)
+        if f:
+            recovered.append(f"备份成功（此前连续失败 {f.get('count', 1)} 次）")
+    return lines, recovered, count
 
 
 def cmd_check(a):
     need_root()
     c = config()
     now = int(time.time())
+    local = dt.datetime.fromtimestamp(now, tz())
+    today = local.strftime("%Y-%m-%d")
     with Lock():
         h = hosts()
         st = load(STATE, {"hosts": {}})
+        st.setdefault("hosts", {})
+        outbox = st.setdefault("outbox", [])
+        changed = False
         for name, info in h.items():
             s = st["hosts"].setdefault(name, {})
-            status_dir = os.path.join(c["root"], name, "status")
-            files = sorted(f for f in os.listdir(status_dir)
-                           if f.startswith("receipt-") and f.endswith(".json")) \
-                if os.path.isdir(status_dir) else []
-            for f in files:
-                p = os.path.join(status_dir, f)
-                try:
-                    with open(p) as fh:
-                        r = json.load(fh)
-                    if not isinstance(r, dict) or "start" not in r:
-                        raise ValueError("缺少字段")
-                except (ValueError, OSError):
-                    os.remove(p)
-                    continue
+            s.pop("overdue_for", None)  # 旧版字段
+            lines, recovered, count = [], [], 0
+            for r in read_receipts(c, name):
                 label = re.sub(r"[\x00-\x1f\x7f]", "", str(r.get("label") or ""))[:32].strip()
                 if label and label != info.get("label"):
                     info["label"] = label  # 显示名称随回执同步
-                    save(HOSTS, h)
-                if r.get("status") == "info":  # 修改时间或名称：只同步，不通知
-                    if re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(r.get("time") or "")):
-                        info["time"] = r["time"]
-                        save(HOSTS, h)
-                    os.remove(p)
-                    continue
-                if notify(receipt_text(display(name, info), r)) or not c["token"]:
-                    os.remove(p)
-                    s["last"] = {k: r.get(k) for k in ("start", "end", "status", "error", "added",
-                                                       "snapshot", "time", "version")}
-                    if r.get("time") and r["time"] != info.get("time"):
-                        info["time"] = r["time"]
-                        save(HOSTS, h)
-                else:
-                    break  # 发送失败，保留回执，下次重试
-            last = s.get("last")
-            if not last or s.get("paused_until", 0) > now:
-                continue
-            due = last_due(info["time"], now)
-            if last["start"] < due - 600 and now > due + c["late"] * 60:
-                if s.get("overdue_for") != due:
-                    if notify(f"⚠️ {display(name, info)} 未收到备份（计划 {fmt_time(due)}）"):
-                        s["overdue_for"] = due
-        local = dt.datetime.fromtimestamp(now, tz())
-        today = local.strftime("%Y-%m-%d")
+                    changed = True
+                t = str(r.get("time") or "")
+                if re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", t) and t != info.get("time"):
+                    info["time"] = t
+                    changed = True
+                ln, rc, n = apply_receipt(s, info, r)
+                lines, recovered, count = lines + ln, recovered + rc, count + n
+            shown = display(name, info)
+            if s.get("paused_until", 0) <= now and not s.get("overdue"):
+                due = overdue_due(s, info, c, now)
+                if due:
+                    lines.append(f"⏰ 没有按时备份（计划 {fmt_time(due)}，上次收到 "
+                                 f"{fmt_time(s['last']['start'], True)}）")
+                    count += 1
+                    s["overdue"] = due
+            msg = []
+            if lines:
+                msg.append(f"⚠️ {shown} 有 {count} 个新问题" if count > 1 else f"⚠️ {shown} 出现新问题")
+                msg += lines
+            if recovered:
+                msg.append(f"✅ {shown} 已恢复：{'，'.join(recovered)}")
+            if msg:
+                outbox.append("\n".join(msg))
+            if s.get("size_day") != today:  # 占用每天统计一次，菜单直接读取
+                s["size"] = du(os.path.join(c["root"], name, "repo"))
+                s["size_day"] = today
+        if changed:
+            save(HOSTS, h)
         week = local.strftime("%G-W%V")
-        # 每周一 09:00 后发汇总（按配置的时区，不依赖 cron 的时区支持）
+        # 每周一 09:00 后发周报（按配置的时区，不依赖 cron 的时区支持）
         if h and local.weekday() == 0 and local.hour >= 9 and st.get("summary_week") != week:
-            if notify(status_text()):
-                st["summary_week"] = week
+            outbox.append(summary_text(st))
+            st["summary_week"] = week
         usage = shutil.disk_usage(c["root"])
-        if usage.used / usage.total > 0.9 and st.get("disk_warned") != today:
-            if notify(f"⚠️ 备份总服务器磁盘已用 {usage.used / usage.total:.0%}，"
-                      f"剩余 {fmt_size(usage.free)}"):
-                st["disk_warned"] = today
+        ratio = usage.used / usage.total
+        if ratio > 0.9 and not st.get("disk_warned"):
+            outbox.append(f"⚠️ 备份总服务器磁盘已用 {ratio:.0%}，剩余 {fmt_size(usage.free)}")
+            st["disk_warned"] = True
+        elif ratio < 0.85:
+            st.pop("disk_warned", None)
+        if not c["token"] or not c["chat"]:
+            outbox.clear()  # 没有设置 Telegram，不积压
+        while outbox and notify(outbox[0]):
+            outbox.pop(0)
+        st["outbox"] = outbox[-50:]  # 发送失败的留到下次
         save(STATE, st)
 
 
 def cmd_summary(a):
     need_root()
-    notify(status_text())
+    notify(summary_text(load(STATE, {"hosts": {}})))
 
 
-def status_text():
+def summary_text(st):
+    """Telegram 周报：每台机器一行，问题机器在前。"""
     c = config()
-    st = load(STATE, {"hosts": {}})
-    lines = ["📋 备份汇总"]
-    total = 0
-    for name, info in sorted(hosts().items()):
-        last = st["hosts"].get(name, {}).get("last")
-        size = du(os.path.join(c["root"], name, "repo"))
-        total += size
-        if not last:
-            state = "尚未备份"
-        elif last["status"] == "ok":
-            state = f"✅ {fmt_time(last['end'], True)}"
+    now = int(time.time())
+    rows, total = [], 0
+    for name, info in hosts().items():
+        s = st.get("hosts", {}).get(name, {})
+        total += s.get("size", 0)
+        issues = host_issues(name, info, s, c, now)
+        if issues:
+            icon = "❌" if issues[0][0] == "31" else "⚠️"
+            more = f"，另有 {len(issues) - 1} 项" if len(issues) > 1 else ""
+            rows.append((0, f"{icon} {display(name, info)} · {issues[0][1]}{more}"))
         else:
-            state = f"❌ {fmt_time(last.get('end') or last['start'], True)} {last.get('error', '')}"
-        shown = display(name, info)
-        shown = f"{shown}（{name}）" if shown != name else name
-        lines.append(f"{shown}  每天 {info['time']}  {state}  占用 {fmt_size(size)}")
+            ok = s.get("last_ok")
+            when = fmt_time(ok, True) if ok else "-"
+            rows.append((1, f"✅ {display(name, info)} · {when} · {fmt_size(s.get('size'))}"))
     usage = shutil.disk_usage(c["root"])
-    lines.append(f"合计 {fmt_size(total)}，磁盘已用 {fmt_size(usage.used)} / {fmt_size(usage.total)}")
+    lines = ["📋 备份周报"] + [t for _, t in sorted(rows, key=lambda x: x[0])]
+    lines.append(f"合计 {fmt_size(total)} · 磁盘 {fmt_size(usage.used)} / {fmt_size(usage.total)}")
     return "\n".join(lines)
 
 
@@ -463,7 +602,7 @@ def cmd_status(a):
     need_root()
     if not os.path.exists(CONF):
         die("bk-server 还没有安装，先运行 python3 bk-server.py install")
-    print(status_text())
+    print_overview(all_hosts=True)
 
 
 def cmd_pause(a):
@@ -646,27 +785,191 @@ def menu_action(label, fn):
         error(f"{label}未完成：{e}")
 
 
-def pick_host(prompt, allow_all=False):
+def width(text):
+    return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in str(text))
+
+
+def pad(text, w):
+    return f"{text}{' ' * max(w - width(text), 1)}"
+
+
+def clip(text, w):
+    text = str(text)
+    if width(text) <= w:
+        return text
+    res = ""
+    for ch in text:
+        if width(res + ch) > w - 1:
+            break
+        res += ch
+    return res + "…"
+
+
+def heading(text):
+    print("\n" + color("1;36", text))
+
+
+def rule():
+    print(color("36", "-" * 32))
+
+
+def host_rows(c, st, now):
+    """[(严重程度, 名称, 问题列表)]，问题机器在前。"""
+    rows = []
+    for name, info in hosts().items():
+        issues = host_issues(name, info, st["hosts"].get(name, {}), c, now)
+        level = 0 if issues and issues[0][0] == "31" else 1 if issues else 2
+        rows.append((level, name, issues))
+    return sorted(rows, key=lambda x: (x[0], display(x[1], hosts()[x[1]]).lower()))
+
+
+def host_line(name, info, s, issues):
+    if issues:
+        tone, text = issues[0]
+        more = f" 另有 {len(issues) - 1} 项" if len(issues) > 1 else ""
+        return f"{display(name, info)} · {color(tone, clip(text, 48))}{more}"
+    ok = s.get("last_ok")
+    return f"{display(name, info)} · " + color("32", f"{fmt_time(ok, True)} 备份成功" if ok else "正常")
+
+
+def print_overview(all_hosts=False):
+    """第一屏：机器数量、磁盘，以及有问题的机器（all_hosts 时列出全部）。"""
+    c = config()
+    st = load(STATE, {"hosts": {}})
+    st.setdefault("hosts", {})
+    now = int(time.time())
     h = hosts()
-    names = sorted(h)
-    if not names:
-        print("还没有接入机器")
-        return None
-    for i, n in enumerate(names, 1):
-        shown = display(n, h[n])
-        print(f"  {color('36', f'{i:>2}.')} {shown if shown == n else f'{shown}（{n}）'}")
-    v = ask(f"{prompt}（0 返回）：")
-    if not v or v == "0":
-        return None
-    if v.isdigit() and 1 <= int(v) <= len(names):
-        return names[int(v) - 1]
-    if v in names or (allow_all and v == "all"):
-        return v
-    warn(f"没有机器 {v}")
-    return None
+    usage = shutil.disk_usage(c["root"])
+    line = f"{len(h)} 台机器 · 磁盘 {fmt_size(usage.used)} / {fmt_size(usage.total)}"
+    if not c["token"]:
+        line += " · Telegram " + color("33", "未设置")
+    print(line)
+    if not h:
+        print(color("33", "还没有接入机器，选 2 接入"))
+        return
+    rows = host_rows(c, st, now)
+    shown = [r for r in rows if all_hosts or r[2]]
+    for _, name, issues in shown:
+        print(f"  {host_line(name, h[name], st['hosts'].get(name, {}), issues)}")
+    if not any(r[2] for r in rows) and not all_hosts:
+        print("  " + color("32", "全部正常"))
+
+
+def menu_hosts():
+    while True:
+        c = config()
+        st = load(STATE, {"hosts": {}})
+        st.setdefault("hosts", {})
+        h = hosts()
+        heading("机器")
+        rule()
+        if not h:
+            print("还没有接入机器")
+            return
+        rows = host_rows(c, st, int(time.time()))
+        for i, (_, name, issues) in enumerate(rows, 1):
+            option(i, host_line(name, h[name], st["hosts"].get(name, {}), issues))
+        print()
+        option(0, "返回")
+        print()
+        v = ask("请选择编号： ")
+        if v is None or v == "0":
+            return
+        if v.isdigit() and 1 <= int(v) <= len(rows):
+            menu_host(rows[int(v) - 1][1])
+        else:
+            warn("无效选项，请按菜单输入编号。")
+
+
+def print_host(name):
+    c = config()
+    now = int(time.time())
+    info = hosts()[name]
+    s = load(STATE, {"hosts": {}}).get("hosts", {}).get(name, {})
+    heading(full_name(name, info))
+    ok = s.get("last_ok")
+    size = fmt_size(s["size"]) if "size" in s else "未统计"
+    print(f"每天 {info['time']} · 占用 {size} · 上次成功 {fmt_time(ok, True) if ok else '无'}")
+    apps = list(s.get("apps", [])) + ([f"路径 {s['paths']} 个"] if s.get("paths") else [])
+    if apps:
+        print(f"备份内容 {short_names(apps, 5)}")
+    if s.get("paused_until", 0) > now:
+        print(color("33", f"未收到备份提醒已暂停到 {fmt_time(s['paused_until'], True)}"))
+    rule()
+    issues = 0
+    f = s.get("fail")
+    if f:
+        issues += 1
+        print(color("31", f"备份失败 · {fmt_time(f['since'], True)} 起，连续 {f.get('count', 1)} 次"))
+        m = re.fullmatch(r"(.*?)（(.*)）", f.get("error") or "", re.S)
+        if m:
+            print(f"  {m.group(1)}\n  原文：{m.group(2)}")
+        else:
+            print(f"  {f.get('error') or '未知错误'}")
+    if not s.get("last"):
+        issues += 1
+        print(color("33", "还没有收到备份"))
+    else:
+        due = overdue_due(s, info, c, now)
+        if due:
+            issues += 1
+            print(color("33", f"未收到备份 · 计划 {fmt_time(due, True)}，上次收到 {fmt_time(s['last']['start'], True)}"))
+    groups = by_type(s.get("problems", {}).values())
+    for t, xs in groups.items():
+        issues += 1
+        print(color("33", f"{PROBLEM_TITLES[t]} · {len(xs)}" if t != "empty" else PROBLEM_TITLES[t]))
+        for x in xs:
+            if t == "new":
+                print(f"  {pad(x['name'], 16)}{x.get('detail', '')}")
+            elif t == "missing":
+                print(f"  {pad(x['name'], 16)}{fmt_time(x['since'], True)} 起")
+            elif t == "path":
+                print(f"  {x['name']}" + (f"（{x['detail']}）" if x.get("detail") else ""))
+            elif t == "warn":
+                print(f"  {x['name']}")
+    if set(groups) & {"empty", "new", "missing", "path"}:
+        print(f"以上待处理项需在 {display(name, info)} 上运行 bk，从“备份内容”处理")
+    if not issues:
+        print(color("32", "正常"))
+
+
+def menu_host(name):
+    while name in hosts():
+        print_host(name)
+        rule()
+        paused = load(STATE, {"hosts": {}}).get("hosts", {}).get(name, {}).get("paused_until", 0) > time.time()
+        option(1, "恢复未收到备份提醒" if paused else "暂停未收到备份提醒")
+        option(2, "移除这台机器", "31")
+        print()
+        option(0, "返回")
+        print()
+        v = ask("请选择编号： ")
+        if v is None or v == "0":
+            return
+        if v == "1":
+            if paused:
+                menu_action("恢复提醒", lambda: call(cmd_pause, name=name, hours=0))
+                continue
+            hrs = ask("暂停小时数（回车为 24，0 返回）：")
+            if hrs is None or hrs == "0":
+                continue
+            if hrs and not hrs.isdigit():
+                warn("请输入小时数。")
+                continue
+            menu_action("暂停提醒", lambda: call(cmd_pause, name=name, hours=int(hrs or 24)))
+        elif v == "2":
+            if ask(f"移除 {name}？它将无法再上传备份 [y/N] ") not in ("y", "Y"):
+                continue
+            menu_action("移除机器", lambda: call(cmd_remove, name=name,
+                                               purge=ask("同时删除它的备份？[y/N] ") in ("y", "Y")))
+            ask("\n按回车返回… ")
+            return
+        else:
+            warn("无效选项，请按菜单输入编号。")
 
 
 def menu_add():
+
     v = ask("粘贴机器上显示的 bk-server add 那一行（0 返回）：")
     if not v or v == "0":
         return
@@ -681,27 +984,13 @@ def menu_add():
     call(cmd_add, name=tokens[0], key=tokens[1:], replace=False)
 
 
-def menu_remove():
-    name = pick_host("选择要移除的机器")
-    if name:
-        call(cmd_remove, name=name, purge=ask("同时删除它的备份？[y/N] ") in ("y", "Y"))
-
-
-def menu_pause():
-    name = pick_host("选择机器，all 为全部", allow_all=True)
-    if not name:
-        return
-    h = ask("暂停小时数（回车为 24，0 为恢复提醒）：")
-    if h is not None and (h == "" or h.isdigit()):
-        call(cmd_pause, name=name, hours=int(h or 24))
-
-
 def menu_settings():
     """返回 True 表示 bk-server 已卸载。"""
     while True:
         c = config()
-        print("\n" + color("1;36", "设置"))
-        print(color("36", "-" * 32))
+        heading("设置")
+        print(f"存放目录 {c['root']} · 时区 {c['tz']}")
+        rule()
         option(1, f"Telegram（{'已设置' if c['token'] else '未设置'}，设置后发送测试通知）")
         option(2, "在线更新 bk-server")
         option(3, "卸载 bk-server", "31")
@@ -730,19 +1019,17 @@ def menu():
     need_root()
     while True:
         installed = os.path.exists(CONF)
-        print("\n" + color("1;36", "备份总服务器"))
+        heading(f"备份总服务器 v{VERSION}")
         if installed:
-            c = config()
-            tg = color("32", "已设置") if c["token"] else color("33", "未设置")
-            print(f"存放目录 {c['root']} · {c['tz']} · Telegram {tg}")
-            print("\n".join(status_text().splitlines()[1:]))  # 各机器状态和磁盘用量
-        print(color("36", "-" * 32))
+            print_overview()
+        else:
+            print(color("33", "还没有安装"))
+        rule()
         if not installed:
             items = [("安装", lambda: call(cmd_install, root=None, tz=None))]
         else:
-            items = [("接入机器", menu_add),
-                     ("移除机器", menu_remove),
-                     ("暂停未收到备份提醒", menu_pause),
+            items = [("机器", menu_hosts),
+                     ("接入机器", menu_add),
                      ("设置", None)]
         for i, (text, _) in enumerate(items, 1):
             option(i, text)
@@ -761,7 +1048,8 @@ def menu():
                 return
             continue
         menu_action(text, fn)
-        ask("\n按回车返回… ")
+        if fn is not menu_hosts:  # 机器列表自带返回
+            ask("\n按回车返回… ")
 
 
 def main():
