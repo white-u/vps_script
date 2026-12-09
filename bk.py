@@ -2034,7 +2034,7 @@ def menu_choose(title, options):
 
 
 def menu_content():
-    """分组列出待处理、已备份和已忽略的服务；可连续处理，按 0 返回。"""
+    """分组列出已备份、未备份和已忽略的服务；可连续处理，按 0 返回。"""
     print("正在扫描本机应用……")
     apps = discover()
     expanded = set()
@@ -2042,24 +2042,29 @@ def menu_content():
     try:
         while True:
             sel = selection()
-            # 找不到的服务和路径排在新服务前面，折叠时不会被藏起来
-            pend = sorted((x for x in refresh_pending(apps) if x["type"] != "empty"),
-                          key=lambda x: x["type"] == "new")
-            pending_keys = {x["key"] for x in pend}
+            pend = refresh_pending(apps)
+            missing = {x["name"] for x in pend if x["type"] == "missing"}
+            gone = {x["name"]: x["detail"] for x in pend if x["type"] == "path"}
             groups = []
-            rows = [(("pend",) + (x["type"], x["name"], x["detail"]),
-                     f"{pad(x['name'], 16)}{x['detail']}" if x["type"] == "new" else
-                     f"{pad(x['name'], 16)}本机找不到" if x["type"] == "missing" else
-                     f"{x['name']}（{x['detail']}）不存在" if x["detail"] else f"{x['name']} 不存在")
-                    for x in pend]
-            new = [x["name"] for x in pend if x["type"] == "new"]
-            groups.append(("pend", "待处理", "33", rows,
-                           [(("ignore_all",), f"忽略这 {len(new)} 个新服务")] if len(new) > 1 else []))
-            rows = [(("app", aid), f"{pad(aid, 16)}{apps[aid]['where'] if aid in apps else '本机找不到，已保留'}")
-                    for aid in sorted(sel["apps"]) if f"missing:{aid}" not in pending_keys]
-            rows += [(("upath", p), p if os.path.lexists(p) else f"{p}  不存在，已保留")
-                     for p in sel["paths"] if f"path:{p}" not in pending_keys]
+            rows = []
+            for aid in sorted(sel["apps"]):
+                if aid in missing:
+                    rows.append((("pend", "missing", aid, ""), f"{pad(aid, 16)}" + color("33", "本机找不到")))
+                else:
+                    rows.append((("app", aid), f"{pad(aid, 16)}"
+                                 f"{apps[aid]['where'] if aid in apps else '本机找不到，已保留'}"))
+                rows += [(("pend", "path", p, aid), "  " + color("33", f"{p} 不存在"))
+                         for p, owner in sorted(gone.items()) if owner == aid]
+            for p in sel["paths"]:
+                if p in gone:
+                    rows.append((("pend", "path", p, ""), color("33", f"{p} 不存在")))
+                else:
+                    rows.append((("upath", p), p if os.path.lexists(p) else f"{p}  不存在，已保留"))
             groups.append(("done", "已备份", "32", rows, []))
+            new = [x for x in pend if x["type"] == "new"]
+            groups.append(("new", "未备份", "33",
+                           [(("app", x["name"]), f"{pad(x['name'], 16)}{x['detail']}") for x in new],
+                           [(("ignore_all",), f"忽略这 {len(new)} 个服务")] if len(new) > 1 else []))
             groups.append(("ignored", "已忽略", None,
                            [(("app", aid), f"{pad(aid, 16)}{apps[aid]['where']}")
                             for aid in sorted(sel["ignored"]) if aid in apps], []))
@@ -2161,21 +2166,49 @@ def status_line(c):
 
 
 def backup_running():
+    # 备份进行中 is-active 输出 activating，退出码非零，不能按退出码判断
+    r = run(["systemctl", "is-active", "bk.service"], check=False, capture_output=True)
+    return r.stdout.strip() in ("activating", "active", "reloading")
 
-    return out(["systemctl", "is-active", "bk.service"]).strip() in ("activating", "active", "reloading")
+
+def watch_backup(before):
+    """实时显示后台备份进度；按回车随时返回菜单，备份继续。before 为开始前上次备份的时间。"""
+    import select
+    print("备份在后台进行，断开 SSH 也不影响。按回车返回菜单。")
+    deadline = time.time() + 15  # 等 systemd 真正启动服务
+    while not backup_running() and time.time() < deadline:
+        if (load(STATE, {}).get("last") or {}).get("start", 0) > before:
+            break  # 很快就完成了
+        time.sleep(0.5)
+    while backup_running():
+        prog = load(PROGRESS, None)
+        sys.stdout.write("\r\033[K" + color("33", progress_text(prog) if prog else "正在备份（准备中）"))
+        sys.stdout.flush()
+        if select.select([sys.stdin], [], [], 1)[0]:
+            sys.stdin.readline()
+            return
+    sys.stdout.write("\r\033[K")
+    last = load(STATE, {}).get("last") or {}
+    if last.get("start", 0) <= before:
+        warn("没有看到这次备份的结果，可运行 journalctl -u bk.service 查看")
+    elif last.get("status") == "ok":
+        success(f"备份完成，用时 {last['end'] - last['start']} 秒，新增 {fmt_size(last.get('added'))}")
+    else:
+        error(f"备份失败：{last.get('error') or '未知错误'}")
+    pause()
 
 
 def menu_backup():
+    before = (load(STATE, {}).get("last") or {}).get("start", 0)
     if backup_running():
-        warn("已有备份正在进行，回到菜单可查看进度")
-        return
+        return watch_backup(before)
     call(cmd_run, dry=True, auto=False)
     if not confirm("\n在后台开始备份？", default=True):
         return
     ensure_timer(conf())
     open(MANUAL, "w").close()
     run(["systemctl", "start", "--no-block", "bk.service"])
-    success("已在后台开始备份，断开 SSH 也不影响；完成后 Telegram 通知，回到菜单可查看进度")
+    watch_backup(before)
 
 
 def menu_restore():
@@ -2251,9 +2284,10 @@ def menu():
             if os.path.exists(PASS) and not sel["apps"] and not sel["paths"]:
                 print(color("33", "还没选择备份内容，先选 1"))
             elif os.path.exists(PASS):
-                pend = live_pending()
+                # 未备份的新服务不算问题：Telegram 提醒过一次，在“备份内容”里常驻显示
+                pend = [x for x in live_pending() if x["type"] in ("missing", "path")]
                 if pend:
-                    print(color("33", f"待处理 {len(pend)} 项：{pending_summary(pend)}，选 1 处理"))
+                    print(color("33", f"备份内容有 {len(pend)} 项需要处理：{pending_summary(pend)}，选 1 查看"))
         rule()
         if not c:
             items = [("接入总服务器", lambda: call(cmd_install, name=None, server=None))]
@@ -2263,7 +2297,7 @@ def menu():
         else:
             items = [("备份内容", menu_content),
                      ("立即备份", menu_backup),
-                     ("恢复", menu_restore)]
+                     ("备份恢复", menu_restore)]
         if c:
             items.append(("设置", None))
         for i, (text, _) in enumerate(items, 1):
@@ -2283,7 +2317,7 @@ def menu():
                 return
             continue
         menu_action(text, fn)
-        if fn is not menu_content:  # 备份内容自带列表，返回时不再停顿
+        if fn not in (menu_content, menu_backup):  # 这两项自己处理返回，不再停顿
             pause()
 
 

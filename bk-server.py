@@ -367,9 +367,9 @@ def short_names(names, n=3):
     return "、".join(names[:n]) + (f" 等 {len(names)} 个" if len(names) > n else "")
 
 
-PROBLEM_TITLES = {"empty": "未选择备份内容", "new": "新服务", "missing": "本机找不到",
+PROBLEM_TITLES = {"empty": "未选择备份内容", "new": "未备份的服务", "missing": "本机找不到",
                   "path": "路径不存在", "warn": "备份警告"}
-PROBLEM_COUNTS = {"new": "个新服务", "missing": "个服务找不到", "path": "个路径不存在", "warn": "个备份警告"}
+PROBLEM_COUNTS = {"new": "个服务未备份", "missing": "个服务找不到", "path": "个路径不存在", "warn": "个备份警告"}
 
 
 def by_type(items):
@@ -383,7 +383,7 @@ def problems_summary(items):
     groups = by_type(items)
     if "empty" in groups:
         return "还没有选择备份内容"
-    return "待处理：" + "、".join(f"{len(xs)} {PROBLEM_COUNTS[t]}" for t, xs in groups.items())
+    return "、".join(f"{len(xs)} {PROBLEM_COUNTS[t]}" for t, xs in groups.items())
 
 
 def problem_lines(items):
@@ -428,7 +428,8 @@ def host_issues(name, info, s, c, now):
         hours = (now - s["last"]["start"]) // 3600
         paused = "，已暂停提醒" if s.get("paused_until", 0) > now else ""
         issues.append(("33", f"超过 {hours} 小时没有收到备份{paused}"))
-    probs = list(s.get("problems", {}).values())
+    # 未备份的新服务只在出现时通知一次、在详情里列出，不算机器有问题
+    probs = [x for x in s.get("problems", {}).values() if x.get("type") != "new"]
     if probs:
         issues.append(("33", problems_summary(probs)))
     return issues
@@ -916,8 +917,9 @@ def print_host(name):
             print(color("33", f"未收到备份 · 计划 {fmt_time(due, True)}，上次收到 {fmt_time(s['last']['start'], True)}"))
     groups = by_type(s.get("problems", {}).values())
     for t, xs in groups.items():
-        issues += 1
-        print(color("33", f"{PROBLEM_TITLES[t]} · {len(xs)}" if t != "empty" else PROBLEM_TITLES[t]))
+        issues += t != "new"
+        print(color(None if t == "new" else "33",
+                    f"{PROBLEM_TITLES[t]} · {len(xs)}" if t != "empty" else PROBLEM_TITLES[t]))
         for x in xs:
             if t == "new":
                 print(f"  {pad(x['name'], 16)}{x.get('detail', '')}")
@@ -928,7 +930,7 @@ def print_host(name):
             elif t == "warn":
                 print(f"  {x['name']}")
     if set(groups) & {"empty", "new", "missing", "path"}:
-        print(f"以上待处理项需在 {display(name, info)} 上运行 bk，从“备份内容”处理")
+        print(f"在 {display(name, info)} 上运行 bk，从“备份内容”处理")
     if not issues:
         print(color("32", "正常"))
 
