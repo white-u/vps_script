@@ -362,7 +362,8 @@ def restic_restore(c, args):
 FRIENDLY = [
     (r"Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED",
      "总服务器的指纹变了（可能重装过）。确认无误后重新运行 bk install 更新指纹"),
-    (r"Permission denied \(publickey\)", "总服务器拒绝了本机密钥，确认已在总服务器接入这台机器"),
+    (r"Permission denied \(publickey\)",
+     "总服务器拒绝了本机密钥：还没有接入，或这个名称已被另一台机器接替（这台机器不再使用时运行 bk uninstall）"),
     (r"Connection refused|Connection timed out|No route to host|Could not resolve hostname|"
      r"Network is unreachable|ssh: connect to host",
      "连不上总服务器，检查网络、地址和端口"),
@@ -375,13 +376,13 @@ FRIENDLY = [
 
 
 def friendly(err, fallback):
-    """把 restic / ssh 的常见报错换成中文说明，附上原文最后一行便于排查。"""
-    lines = [x for x in (err or "").strip().splitlines() if x.strip()]
-    last = lines[-1].strip()[:160] if lines else ""
+    """把 restic / ssh 的常见报错换成中文说明，附上匹配到的原文便于排查。"""
+    lines = [x.strip() for x in (err or "").strip().splitlines() if x.strip()]
     for pattern, text in FRIENDLY:
-        if re.search(pattern, err or "", re.I):
-            return f"{text}（{last}）" if last else text
-    return last or fallback
+        hit = next((x for x in lines if re.search(pattern, x, re.I)), "")
+        if hit:
+            return f"{text}（{hit[:160]}）"
+    return lines[-1][:160] if lines else fallback
 
 
 def restic_ok(c, args):
@@ -1523,26 +1524,52 @@ def compose_cmd(ctl):
     return cmd
 
 
+def tail_of(r, n=3):
+    lines = [x for x in (r.stdout + r.stderr).strip().splitlines() if x.strip()]
+    return "\n".join(lines[-n:])
+
+
 def app_start(ctl):
+    # 输出只在失败时显示；启动失败的原因由检查环节从日志里取
     if ctl.get("type") == "systemd":
         run(["systemctl", "daemon-reload"], check=False)
-        run(["systemctl", "start"] + ctl["units"], check=False)
+        run(["systemctl", "start"] + ctl["units"], check=False, capture_output=True)
     elif ctl.get("type") == "docker":
         if not shutil.which("docker"):
             die("本机没有 Docker，先安装 Docker 再恢复")
         for img in ctl.get("images", []):
             if out(["docker", "image", "inspect", img["name"]]) or not img.get("digests"):
                 continue
-            # 用备份时的同一版本镜像
-            if run(["docker", "pull", img["digests"][0]], check=False).returncode == 0:
-                run(["docker", "tag", img["digests"][0], img["name"]], check=False)
+            print(f"正在拉取镜像 {img['name']}……")  # 用备份时的同一版本
+            r = run(["docker", "pull", img["digests"][0]], check=False, capture_output=True)
+            if r.returncode == 0:
+                run(["docker", "tag", img["digests"][0], img["name"]], check=False, capture_output=True)
+            else:
+                warn(f"拉取 {img['name']} 失败：{tail_of(r, 1)}")
         if ctl.get("compose"):
-            run(compose_cmd(ctl) + ["up", "-d"], check=False)
+            r = run(compose_cmd(ctl) + ["up", "-d"], check=False, capture_output=True)
+            if r.returncode != 0:
+                warn(f"docker compose 启动失败：\n{tail_of(r)}")
         else:
             missing = [ct for ct in ctl["containers"] if not out(["docker", "inspect", ct])]
             if missing:
                 warn(f"容器 {'、'.join(missing)} 需要按备份中的 meta/docker-<名称>.json 重新创建")
             run(["docker", "start"] + [ct for ct in ctl["containers"] if ct not in missing], check=False)
+
+
+def app_logs(ctl, n=5):
+    """服务最近的日志，用于说明检查为什么没通过。"""
+    if ctl.get("type") == "systemd":
+        cmd = ["journalctl", "--no-pager", "-o", "cat", "-n", str(n), "--since", "-3min"]
+        for u in ctl["units"]:
+            cmd += ["-u", u]
+        text = out(cmd)
+    elif ctl.get("type") == "docker":
+        text = "\n".join(tail_of(run(["docker", "logs", "--tail", str(n), ct], check=False, capture_output=True), n)
+                         for ct in ctl.get("containers", []))
+    else:
+        return []
+    return [x.strip() for x in text.splitlines() if x.strip()][-n:]
 
 
 def app_check(ctl):
@@ -1657,6 +1684,12 @@ def restore_app(c, snap, aid, yes, meta=None):
                 error(f"恢复出错：{e}")
             ok = False
         if not ok:
+            logs = app_logs(ctl)
+            if logs:
+                print("服务日志：\n  " + "\n  ".join(clip(x, 160) for x in logs), file=sys.stderr)
+            # 跳过 systemd 自己的通用提示，取服务输出的报错
+            own = [x for x in logs if not re.match(r"(\S+\.service: |Failed to start |Started |Stopped )", x)]
+            reason = next((x for x in reversed(own) if re.search(r"error|fail|denied|错误", x, re.I)), "")
             app_stop(ctl)
             for p in reversed(placed):
                 if os.path.isdir(p) and not os.path.islink(p):
@@ -1671,7 +1704,7 @@ def restore_app(c, snap, aid, yes, meta=None):
                 pass
             shutil.rmtree(tmp, ignore_errors=True)
             shutil.rmtree(before, ignore_errors=True)
-            die("恢复后检查未通过，已换回恢复前的数据")
+            die("恢复后检查未通过，已换回恢复前的数据" + (f"：{clip(reason, 120)}" if reason else ""))
     shutil.rmtree(tmp, ignore_errors=True)
     shutil.rmtree(before, ignore_errors=True)  # 恢复成功，替换下来的旧数据不再保留
     success(f"已恢复到 {fmt_time(snap['ts'], c)}，{aid} 运行正常")
@@ -1775,10 +1808,22 @@ def cmd_install(a):
         if not sys.stdin.isatty():
             die("用法：bk install <本机名称> <总服务器地址:SSH端口>")
         if not a.name:
-            dflt = default_name()
-            a.name = (ask(f"本机名称（回车使用 {dflt}）：" if dflt else "本机名称：") or "") or dflt
-            if not a.name:
+            print("  1. 新机器\n  2. 接替一台已有的机器（换机器或重装后，接回它在总服务器上的备份）")
+            kind = ask("请选择（回车为 1，0 返回）：")
+            if kind is None or kind == "0":
                 return
+            if kind == "2":
+                a.name = (ask("原来的名称（总服务器上的标识，如 orangevps-sg）：") or "").lower()
+                if not NAME_RE.match(a.name):
+                    die("名称只能用字母、数字和 -，最长 24 位")
+                a.takeover = True
+                print("接回后需要输入原来的恢复密码（在原机器运行 bk key 查看）。"
+                      "原机器还能用时，先在原机器上立即备份一次，再到总服务器运行下面那一行。")
+            else:
+                dflt = default_name()
+                a.name = (ask(f"本机名称（回车使用 {dflt}）：" if dflt else "本机名称：") or "") or dflt
+                if not a.name:
+                    return
         if not a.server:
             a.server = ask("总服务器地址:SSH端口（只填地址时用 22）：") or ""
             if not a.server:
@@ -1845,9 +1890,14 @@ def cmd_install(a):
         if v is None or v == "0":
             print("之后在 bk 菜单里选“连接总服务器”继续")
             return
-        if sftp(c, ["ls /schedule.json"]).returncode == 0:
+        r = sftp(c, ["ls /schedule.json"])
+        if r.returncode == 0:
             break
-        warn("总服务器还没有接入这台机器，确认上面那一行已运行成功")
+        if re.search(r"Permission denied", r.stderr):
+            warn("总服务器还没有接入这台机器，确认上面那一行已运行成功"
+                 + ("并选择了替换" if getattr(a, "takeover", False) else ""))
+        else:
+            warn(friendly(r.stderr, "连不上总服务器"))
     cmd_connect(a)
 
 

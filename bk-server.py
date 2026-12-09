@@ -272,9 +272,10 @@ def cmd_add(a):
                 old_key = f.read().split(None, 1)[1].strip()  # 去掉开头的 restrict
         except (OSError, IndexError):
             old_key = ""
-        if name in h and old_key and old_key.split()[:2] != key.split()[:2] and not a.replace:
-            msg = (f"{name} 已被另一台机器使用。替换后原机器无法再备份，并会接管它的备份，"
-                   "只在同一台机器重装时这样做")
+        replacing = name in h and old_key and old_key.split()[:2] != key.split()[:2]
+        if replacing and not a.replace:
+            msg = (f"{name} 已被另一台机器使用。替换后原机器无法再备份，由新机器接管它的备份。"
+                   "原机器还能用时，先在原机器上立即备份一次再替换")
             if not sys.stdin.isatty() or ask(f"{msg}。替换？[y/N] ") not in ("y", "Y"):
                 die(f"{msg}；换一个名称接入，或确认后加 --replace")
         try:
@@ -304,6 +305,8 @@ def cmd_add(a):
         save(HOSTS, h)
         write_schedule(name, slot)
     success(f"{'已更新' if existed else '已开通'} {name}，每天 {slot}（{c['tz']}）备份")
+    if replacing:
+        print("原机器已无法再备份；不再使用时在原机器上运行 bk uninstall")
 
 
 def cmd_remove(a):
