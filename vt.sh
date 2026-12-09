@@ -176,8 +176,9 @@ version_is_older() {
 download_script() {
     local file=$1 target=$2
     ensure_downloader || return 1
+    # 时间参数绕过 GitHub 缓存，避免取到旧内容
     curl -q -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 8 --max-time 30 \
-        -o "$target" "${SOURCE_URL}/${file}" || fail "无法下载 ${file}，可把脚本上传到 vt.sh 同目录后重试。"
+        -H 'Cache-Control: no-cache' -o "$target" "${SOURCE_URL}/${file}?t=$(date +%s)" || fail "无法下载 ${file}，可把脚本上传到 vt.sh 同目录后重试。"
 }
 
 install_script() (

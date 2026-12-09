@@ -1614,7 +1614,9 @@ def version_tuple(v):
 def self_update(url, target, label):
     need_root()
     try:
-        with urllib.request.urlopen(url, timeout=30) as r:
+        # 加时间参数绕过 GitHub 缓存，避免取到旧内容把较新的版本换回去
+        req = urllib.request.Request(f"{url}?t={int(time.time())}", headers={"Cache-Control": "no-cache"})
+        with urllib.request.urlopen(req, timeout=30) as r:
             data = r.read()
         text = data.decode()
         import ast
