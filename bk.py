@@ -2038,6 +2038,7 @@ def menu_content():
     print("正在扫描本机应用……")
     apps = discover()
     expanded = set()
+    start = selection()  # 用于判断这次是否真的调整过
     try:
         while True:
             sel = selection()
@@ -2094,9 +2095,11 @@ def menu_content():
     finally:
         st = load(STATE, {})
         pend = st.get("pending", [])
-        # 和总服务器上次收到的不同时才同步（不产生通知）
-        if [x["key"] for x in pend] != st.get("sent") and os.path.exists(CONF) and os.path.exists(PASS):
-            print("正在同步到总服务器……")
+        # 只在这次调整过、且待处理项和总服务器上次收到的不同时同步（不产生通知）；
+        # 没调整过的留给下次备份的回执
+        if (selection() != start and [x["key"] for x in pend] != st.get("sent")
+                and os.path.exists(CONF) and os.path.exists(PASS)):
+            print("正在把调整同步到总服务器……")
             send_info(conf(), pend)
 
 
