@@ -1813,7 +1813,7 @@ def cmd_install(a):
             if kind is None or kind == "0":
                 return
             if kind == "2":
-                a.name = (ask("原来的名称（总服务器上的标识，如 orangevps-sg）：") or "").lower()
+                a.name = (ask("原来的名称（总服务器上的标识，如 web-sg）：") or "").lower()
                 if not NAME_RE.match(a.name):
                     die("名称只能用字母、数字和 -，最长 24 位")
                 a.takeover = True
