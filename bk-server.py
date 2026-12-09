@@ -369,7 +369,7 @@ def short_names(names, n=3):
 
 PROBLEM_TITLES = {"empty": "未选择备份内容", "new": "未备份的服务", "missing": "本机找不到",
                   "path": "路径不存在", "warn": "备份警告"}
-PROBLEM_COUNTS = {"new": "个服务未备份", "missing": "个服务找不到", "path": "个路径不存在", "warn": "个备份警告"}
+PROBLEM_COUNTS = {"missing": "个服务找不到", "path": "个路径不存在", "warn": "个备份警告"}
 
 
 def by_type(items):
@@ -459,28 +459,22 @@ def read_receipts(c, name):
 def apply_receipt(s, info, r):
     """把回执合并进这台机器的状态，返回 (新问题说明, 恢复说明, 新问题数)。"""
     lines, recovered, count = [], [], 0
-    info_only = r.get("status") == "info"
-    if "problems" in r or not info_only:
-        cur = {}
-        for x in r.get("problems") or []:
-            if isinstance(x, dict) and x.get("key"):
-                cur[str(x["key"])] = {k: str(x.get(k) or "")[:200] for k in ("key", "type", "name", "detail")}
-        old = s.get("problems", {})
-        if info_only:  # 修改选择时只同步待处理项，备份警告等下次备份再更新
-            cur.update({k: v for k, v in old.items() if v.get("type") == "warn"})
-        else:
-            for w in r.get("warnings") or []:
-                k = "warn:" + err_key(w)
-                cur[k] = {"key": k, "type": "warn", "name": str(w)[:200], "detail": ""}
-        for k, x in cur.items():
-            x["since"] = old.get(k, {}).get("since", r["start"])
-        new = [x for k, x in cur.items() if k not in old]
-        s["problems"] = cur
-        if not info_only:  # 在机器上调整选择时用户就在现场，不再通知
-            lines += problem_lines(new)
-            count += len(new)
-    if info_only:
+    if r.get("status") == "info":  # 修改时间或名称，已在 cmd_check 同步
         return lines, recovered, count
+    cur = {}
+    for x in r.get("problems") or []:
+        if isinstance(x, dict) and x.get("key"):
+            cur[str(x["key"])] = {k: str(x.get(k) or "")[:200] for k in ("key", "type", "name", "detail")}
+    for w in r.get("warnings") or []:
+        k = "warn:" + err_key(w)
+        cur[k] = {"key": k, "type": "warn", "name": str(w)[:200], "detail": ""}
+    old = s.get("problems", {})
+    for k, x in cur.items():
+        x["since"] = old.get(k, {}).get("since", r["start"])
+    new = [x for k, x in cur.items() if k not in old]
+    s["problems"] = cur
+    lines += problem_lines(new)
+    count += len(new)
     s["last"] = {k: r.get(k) for k in ("start", "end", "status", "error", "added", "snapshot", "time", "version")}
     if isinstance(r.get("apps"), list):
         s["apps"] = [str(x)[:40] for x in r["apps"]][:100]
@@ -915,22 +909,20 @@ def print_host(name):
         if due:
             issues += 1
             print(color("33", f"未收到备份 · 计划 {fmt_time(due, True)}，上次收到 {fmt_time(s['last']['start'], True)}"))
-    groups = by_type(s.get("problems", {}).values())
+    # 未备份的服务只在出现时提醒一次，详情里不列出
+    groups = by_type(x for x in s.get("problems", {}).values() if x.get("type") != "new")
     for t, xs in groups.items():
-        issues += t != "new"
-        print(color(None if t == "new" else "33",
-                    f"{PROBLEM_TITLES[t]} · {len(xs)}" if t != "empty" else PROBLEM_TITLES[t]))
+        issues += 1
+        print(color("33", f"{PROBLEM_TITLES[t]} · {len(xs)}" if t != "empty" else PROBLEM_TITLES[t]))
         for x in xs:
-            if t == "new":
-                print(f"  {pad(x['name'], 16)}{x.get('detail', '')}")
-            elif t == "missing":
+            if t == "missing":
                 print(f"  {pad(x['name'], 16)}{fmt_time(x['since'], True)} 起")
             elif t == "path":
                 print(f"  {x['name']}" + (f"（{x['detail']}）" if x.get("detail") else ""))
             elif t == "warn":
                 print(f"  {x['name']}")
-    if set(groups) & {"empty", "new", "missing", "path"}:
-        print(f"在 {display(name, info)} 上运行 bk，从“备份内容”处理")
+    if set(groups) - {"warn"}:
+        print(f"在 {display(name, info)} 上运行 bk，从“备份内容”处理，下次备份后这里更新")
     if not issues:
         print(color("32", "正常"))
 
