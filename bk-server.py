@@ -635,14 +635,16 @@ def menu_action(label, fn):
 
 
 def pick_host(prompt, allow_all=False):
-    names = sorted(hosts())
+    h = hosts()
+    names = sorted(h)
     if not names:
         print("还没有接入机器")
         return None
     for i, n in enumerate(names, 1):
-        print(f"  {color('36', f'{i:>2}.')} {n}")
-    v = ask(prompt)
-    if not v:
+        shown = display(n, h[n])
+        print(f"  {color('36', f'{i:>2}.')} {shown if shown == n else f'{shown}（{n}）'}")
+    v = ask(f"{prompt}（0 返回）：")
+    if not v or v == "0":
         return None
     if v.isdigit() and 1 <= int(v) <= len(names):
         return names[int(v) - 1]
@@ -653,33 +655,63 @@ def pick_host(prompt, allow_all=False):
 
 
 def menu_add():
-    v = ask("粘贴 bk-server add 那一行，或输入机器名称：")
-    if not v:
+    v = ask("粘贴机器上显示的 bk-server add 那一行（0 返回）：")
+    if not v or v == "0":
         return
     tokens = v.split()
     if tokens[:2] == ["bk-server", "add"]:
         tokens = tokens[2:]
     if len(tokens) < 2:
-        key = ask("公钥：")
-        if not key:
+        key = ask("公钥（0 返回）：")
+        if not key or key == "0":
             return
         tokens += key.split()
     call(cmd_add, name=tokens[0], key=tokens[1:], replace=False)
 
 
 def menu_remove():
-    name = pick_host("选择要移除的机器：")
+    name = pick_host("选择要移除的机器")
     if name:
         call(cmd_remove, name=name, purge=ask("同时删除它的备份？[y/N] ") in ("y", "Y"))
 
 
 def menu_pause():
-    name = pick_host("选择机器（all 为全部）：", allow_all=True)
+    name = pick_host("选择机器，all 为全部", allow_all=True)
     if not name:
         return
-    h = ask("暂停小时数（0 为恢复，回车为 24）：")
+    h = ask("暂停小时数（回车为 24，0 为恢复提醒）：")
     if h is not None and (h == "" or h.isdigit()):
         call(cmd_pause, name=name, hours=int(h or 24))
+
+
+def menu_settings():
+    """返回 True 表示 bk-server 已卸载。"""
+    while True:
+        c = config()
+        print("\n" + color("1;36", "设置"))
+        print(color("36", "-" * 32))
+        option(1, f"Telegram（{'已设置' if c['token'] else '未设置'}，设置后发送测试通知）")
+        option(2, "在线更新 bk-server")
+        option(3, "卸载 bk-server", "31")
+        print()
+        option(0, "返回")
+        print()
+        ch = ask("请选择编号： ")
+        if ch is None or ch == "0":
+            return False
+        if ch == "1":
+            menu_action("设置 Telegram", lambda: call(cmd_telegram, token=None, chat=None))
+        elif ch == "2":
+            menu_action("在线更新 bk-server", lambda: call(cmd_update))
+        elif ch == "3":
+            menu_action("卸载 bk-server", lambda: call(cmd_uninstall, yes=False, purge=False))
+            if not os.path.exists(BIN):
+                return True
+            continue
+        else:
+            warn("无效选项，请按菜单输入编号。")
+            continue
+        ask("\n按回车返回… ")
 
 
 def menu():
@@ -690,21 +722,18 @@ def menu():
         if installed:
             c = config()
             tg = color("32", "已设置") if c["token"] else color("33", "未设置")
-            print(f"存放目录 {c['root']} · {c['tz']} · {len(hosts())} 台机器 · Telegram {tg}")
+            print(f"存放目录 {c['root']} · {c['tz']} · Telegram {tg}")
+            print("\n".join(status_text().splitlines()[1:]))  # 各机器状态和磁盘用量
         print(color("36", "-" * 32))
         if not installed:
             items = [("安装", lambda: call(cmd_install, root=None, tz=None))]
         else:
-            items = [("查看所有机器", lambda: call(cmd_status)),
-                     ("接入机器", menu_add),
+            items = [("接入机器", menu_add),
                      ("移除机器", menu_remove),
                      ("暂停未收到备份提醒", menu_pause),
-                     ("设置 Telegram", lambda: call(cmd_telegram, token=None, chat=None)),
-                     ("发送测试通知", lambda: call(cmd_test)),
-                     ("在线更新 bk-server", lambda: call(cmd_update)),
-                     ("卸载 bk-server", None)]
+                     ("设置", None)]
         for i, (text, _) in enumerate(items, 1):
-            option(i, text, "31" if text.startswith("卸载") else None)
+            option(i, text)
         print()
         option(0, "返回备份" if os.environ.get("VT_BK_FROM_TOOLBOX") == "1" else "退出")
         print()
@@ -716,8 +745,7 @@ def menu():
             continue
         text, fn = items[int(ch) - 1]
         if fn is None:
-            menu_action(text, lambda: call(cmd_uninstall, yes=False, purge=False))
-            if not os.path.exists(BIN):
+            if menu_settings():
                 return
             continue
         menu_action(text, fn)

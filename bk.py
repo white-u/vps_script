@@ -743,9 +743,11 @@ def checklist(app, chosen, interactive):
             print(f"      程序不备份：{short_paths(app['programs'])}")
         if not interactive:
             break
-        ans = input("输入编号切换勾选，回车确认：").strip()
+        ans = (input("输入编号切换勾选，回车确认（0 取消）：") or "").strip()
         if not ans:
             break
+        if ans == "0":
+            return None, 0
         for tok in re.split(r"[\s,，]+", ans):
             if tok.isdigit() and 1 <= int(tok) <= len(selectable):
                 it = selectable[int(tok) - 1]
@@ -805,8 +807,12 @@ def cmd_add(a):
     if not app:
         die(f"没有找到应用 {a.target}，运行 bk scan 查看")
     prev = set(sel["apps"].get(a.target, {}).get("keys", []))
-    chosen, total = checklist(app, prev, sys.stdin.isatty() and not a.yes)
+    chosen, total = checklist(app, set(prev), sys.stdin.isatty() and not a.yes)
+    if chosen is None:
+        return
     if not chosen:
+        if prev and confirm(f"全部取消即不再备份 {a.target}，继续？"):
+            return cmd_remove(argparse.Namespace(target=a.target))
         die("没有勾选任何内容，未加入")
     with SelLock():
         sel = selection()
@@ -1158,8 +1164,11 @@ def pick_snapshot(c, which):
         if not sys.stdin.isatty():
             return snaps[0]
         for i, s in enumerate(snaps[:20], 1):
-            print(f"  {i:>2}  {fmt_time(s['ts'], c)}  {s['short_id']}")
-        ans = input("选择时间点（回车为最新）：").strip()
+            sm = s.get("summary") or {}
+            print(f"  {color('36', f'{i:>2}.')} {fmt_time(s['ts'], c)}  {fmt_size(sm.get('total_bytes_processed'))}")
+        ans = (input("选择时间点（回车为最新，0 返回）：") or "").strip()
+        if ans == "0":
+            return None
         which = ans or "1"
     if which.isdigit() and 1 <= int(which) <= len(snaps):
         return snaps[int(which) - 1]
@@ -1173,6 +1182,8 @@ def cmd_restore(a):
     need_root()
     c = conf()
     snap = pick_snapshot(c, a.at)
+    if not snap:
+        return
     if not a.app:
         return restore_files(c, snap, a.path)
     return restore_app(c, snap, a.app, a.yes)
@@ -1695,63 +1706,107 @@ def menu_action(label, fn):
 
 
 def pick(rows, prompt):
-    """rows: [(值, 显示文字)]。返回所选值，也接受直接输入的文字。"""
+    """rows: [(值, 显示文字)]。输入编号返回对应值，0 或回车返回 None，其他文字原样返回。"""
     for i, (_, text) in enumerate(rows, 1):
         print(f"  {color('36', f'{i:>2}.')} {text}")
-    v = ask(prompt)
-    if not v:
+    v = ask(f"{prompt}（0 返回）：")
+    if not v or v == "0":
         return None
     if v.isdigit() and 1 <= int(v) <= len(rows):
         return rows[int(v) - 1][0]
     return v
 
 
-def menu_install():
-    call(cmd_install, name=None, server=None)
+def confirm(prompt, default=False):
+    v = ask(f"{prompt} {'[Y/n]' if default else '[y/N]'} ")
+    return default if v == "" else v in ("y", "Y")
 
 
-def menu_add():
+def menu_content():
+    """列出全部应用和路径，选一个调整；也可输入路径加入。"""
     apps, sel = discover(), selection()
-    rows = [(n, f"{n:<16}{'已备份' if n in sel['apps'] else '未备份':<6}{apps[n]['where']}") for n in sorted(apps)]
-    target = pick(rows, "选择应用，或输入路径：")
-    if target:
-        call(cmd_add, target=target, yes=False)
-
-
-def menu_remove():
-    sel = selection()
-    rows = [(n, n) for n in sel["apps"]] + [(p, p) for p in sel["paths"]]
-    if not rows:
-        print("还没有备份内容")
+    st = load(STATE, {})
+    st["notified"] = sorted(set(st.get("notified", [])) | set(apps))
+    save(STATE, st)
+    heading("备份内容")
+    rows = []
+    for aid in sorted(set(apps) | set(sel["apps"])):
+        state = color("32", "已备份") if aid in sel["apps"] else "未备份"
+        where = apps[aid]["where"] if aid in apps else "本机已找不到"
+        rows.append((aid, f"{aid:<16}{state}  {where}"))
+    rows += [(p, f"{p}  {color('32', '已备份')}（路径）") for p in sel["paths"]]
+    v = pick(rows, "选择编号调整，或输入要备份的路径")
+    if not v:
         return
-    target = pick(rows, "选择不再备份的项目：")
-    if target:
-        call(cmd_remove, target=target)
+    if v in sel["paths"] or (v in sel["apps"] and v not in apps):
+        if confirm(f"不再备份 {v}？"):
+            call(cmd_remove, target=v)
+    elif v.startswith("/") or v in apps:
+        call(cmd_add, target=v, yes=False)
+    else:
+        warn("无效选项，请按菜单输入编号。")
 
 
-def menu_restore_app():
+def menu_backup():
+    call(cmd_run, dry=True, auto=False)
+    if confirm("\n开始备份？", default=True):
+        call(cmd_run, dry=False, auto=False)
+
+
+def menu_restore():
     c = conf()
-    snaps = snapshots(c)
-    meta = snapshot_meta(c, snaps[0]) if snaps else None
-    rows = [(n, n) for n in (meta or {}).get("apps", {}) if n != "paths"]
-    if not rows:
-        print("还没有备份应用")
+    snap = pick_snapshot(c, None)
+    if not snap:
         return
-    target = pick(rows, "选择要恢复的应用：")
-    if target:
-        call(cmd_restore, app=target, at=None, path=None, yes=False)
+    meta = snapshot_meta(c, snap) or {"apps": {}}
+    rows = [(n, f"应用 {n}") for n in meta["apps"] if n != "paths"]
+    rows.append(("\0files", "部分文件，恢复到 /root/bk-restore-<时间>/，不覆盖现有文件"))
+    v = pick(rows, "恢复什么")
+    if v == "\0files":
+        restore_files(c, snap, None)
+    elif v in meta["apps"]:
+        restore_app(c, snap, v, False)
+    elif v:
+        warn("无效选项，请按菜单输入编号。")
 
 
-def menu_label():
-    v = ask("新的显示名称：")
-    if v:
-        call(cmd_label, label=v)
-
-
-def menu_time():
-    t = ask("每天备份时间（HH:MM）：")
-    if t:
-        call(cmd_time, time=t)
+def menu_settings():
+    """返回 True 表示 bk 已卸载。"""
+    while True:
+        c = conf()
+        heading("设置")
+        rule()
+        option(1, f"备份时间（每天 {c['time']}）")
+        option(2, f"显示名称（{c.get('label', c['name'])}）")
+        option(3, "查看恢复密码")
+        option(4, "在线更新 bk")
+        option(5, "卸载 bk", "31")
+        print()
+        option(0, "返回")
+        print()
+        ch = ask("请选择编号： ")
+        if ch is None or ch == "0":
+            return False
+        if ch == "1":
+            v = ask("每天备份时间（HH:MM，0 返回）：")
+            if v and v != "0":
+                menu_action("修改备份时间", lambda: call(cmd_time, time=v))
+        elif ch == "2":
+            v = ask("新的显示名称，可用中文（0 返回）：")
+            if v and v != "0":
+                menu_action("修改显示名称", lambda: call(cmd_label, label=v))
+        elif ch == "3":
+            menu_action("查看恢复密码", lambda: call(cmd_key))
+            pause()
+        elif ch == "4":
+            menu_action("在线更新 bk", lambda: call(cmd_update))
+            pause()
+        elif ch == "5":
+            menu_action("卸载 bk", lambda: call(cmd_uninstall, yes=False, purge=False))
+            if not os.path.exists(BIN):
+                return True
+        else:
+            warn("无效选项，请按菜单输入编号。")
 
 
 def menu():
@@ -1761,31 +1816,29 @@ def menu():
         heading(f"本机备份 · {c.get('label', c['name'])}" if c else "本机备份")
         if c:
             print(f"总服务器 {c['host']}:{c['port']} · 每天 {c['time']}（{c['tz']}）")
+            sel = load(SEL, {})
+            names = list(sel.get("apps", {})) + sel.get("paths", [])
+            line = f"备份内容 {'、'.join(names) if names else color('33', '未选择')}"
             last = load(STATE, {}).get("last")
             if last:
                 res = {"ok": ("成功", "32"), "fail": (f"失败：{last.get('error')}", "31"),
                        "empty": ("未选择内容", "33")}.get(last["status"], ("未知", "33"))
-                print(f"上次备份 {fmt_time(last['start'], c)} " + color(res[1], res[0]))
+                line += f" · 上次 {fmt_time(last['start'], c)} " + color(res[1], res[0])
+            print(line)
         rule()
         if not c:
-            items = [("接入总服务器", menu_install)]
+            items = [("接入总服务器", lambda: call(cmd_install, name=None, server=None))]
         elif not os.path.exists(PASS):
-            items = [("连接总服务器", lambda: call(cmd_connect)), ("重新接入", menu_install)]
+            items = [("连接总服务器", lambda: call(cmd_connect)),
+                     ("重新接入", lambda: call(cmd_install, name=None, server=None))]
         else:
-            items = [("查看应用", lambda: call(cmd_scan)),
-                     ("加入或调整备份", menu_add),
-                     ("不再备份", menu_remove),
-                     ("查看备份内容", lambda: call(cmd_run, dry=True, auto=False)),
-                     ("立即备份", lambda: call(cmd_run, dry=False, auto=False)),
-                     ("历史备份", lambda: call(cmd_history)),
-                     ("恢复文件", lambda: call(cmd_restore, app=None, at=None, path=None, yes=False)),
-                     ("恢复应用", menu_restore_app),
-                     ("修改备份时间", menu_time),
-                     ("修改显示名称", menu_label),
-                     ("查看恢复密码", lambda: call(cmd_key))]
-        items += [("在线更新 bk", lambda: call(cmd_update)), ("卸载 bk", None)]
+            items = [("选择备份内容", menu_content),
+                     ("立即备份", menu_backup),
+                     ("恢复", menu_restore)]
+        if c:
+            items.append(("设置", None))
         for i, (text, _) in enumerate(items, 1):
-            option(i, text, "31" if text == "卸载 bk" else None)
+            option(i, text)
         print()
         option(0, "返回备份" if os.environ.get("VT_BK_FROM_TOOLBOX") == "1" else "退出")
         print()
@@ -1797,8 +1850,7 @@ def menu():
             continue
         text, fn = items[int(ch) - 1]
         if fn is None:
-            menu_action(text, lambda: call(cmd_uninstall, yes=False, purge=False))
-            if not os.path.exists(BIN):
+            if menu_settings():
                 return
             continue
         menu_action(text, fn)
