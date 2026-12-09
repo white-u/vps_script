@@ -15,6 +15,7 @@ import os
 import pwd
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -438,15 +439,22 @@ def host_issues(name, info, s, c, now):
     return issues
 
 
+RECEIPT_MAX = 1 << 20
+
+
 def read_receipts(c, name):
     status_dir = os.path.join(c["root"], name, "status")
     if not os.path.isdir(status_dir):
         return
     for f in sorted(f for f in os.listdir(status_dir) if f.startswith("receipt-") and f.endswith(".json")):
         p = os.path.join(status_dir, f)
+        # 目录归机器所有：不跟随符号链接，只读不超过 1 MB 的普通文件
         try:
-            with open(p) as fh:
-                r = json.load(fh)
+            fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as fh:
+                st = os.fstat(fh.fileno())
+                data = fh.read(RECEIPT_MAX + 1) if stat.S_ISREG(st.st_mode) else b""
+            r = json.loads(data) if 0 < len(data) <= RECEIPT_MAX else None
             if not isinstance(r, dict) or not isinstance(r.get("start"), int):
                 r = None
         except (ValueError, OSError):

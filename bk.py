@@ -1779,7 +1779,23 @@ def ensure_timer(c):
         write_timer(c)
 
 
+TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+
+
+def valid_tz(tz):
+    """时区会写进 systemd 定时器，只接受真实存在的 IANA 时区名。"""
+    if not isinstance(tz, str) or not re.fullmatch(r"[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*", tz):
+        return False
+    try:
+        ZoneInfo(tz)
+        return True
+    except Exception:  # noqa: BLE001 无效时区有多种异常
+        return False
+
+
 def write_timer(c):
+    if not (isinstance(c.get("time"), str) and TIME_RE.fullmatch(c["time"]) and valid_tz(c.get("tz"))):
+        die(f"备份时间或时区无效：{c.get('time')!r} {c.get('tz')!r}")
     service, timer = unit_texts(c)
     with open(UNIT, "w") as f:
         f.write(service)
@@ -1912,7 +1928,11 @@ def cmd_connect(a):
         die(friendly(r.stderr, "总服务器拒绝连接，确认已在总服务器接入这台机器"))
     sch = load(local, {})
     os.remove(local)
-    c["time"], c["tz"] = sch.get("time", c["time"]), sch.get("tz", c["tz"])
+    # 只采用格式正确的时间和时区，总服务器下发的内容会写进定时器
+    if isinstance(sch, dict) and isinstance(sch.get("time"), str) and TIME_RE.fullmatch(sch["time"]):
+        c["time"] = sch["time"]
+    if isinstance(sch, dict) and valid_tz(sch.get("tz")):
+        c["tz"] = sch["tz"]
     save(CONF, c)
     exists = sftp(c, ["ls /repo/config"]).returncode == 0
     rejoined = False  # 输入恢复密码接回已有备份（多半是新机器）
@@ -1951,7 +1971,7 @@ def cmd_connect(a):
 def cmd_time(a):
     need_root()
     c = conf()
-    if not re.match(r"^([01]\d|2[0-3]):[0-5]\d$", a.time):
+    if not TIME_RE.fullmatch(a.time):
         die("时间格式为 HH:MM")
     c["time"] = a.time
     save(CONF, c)
