@@ -893,6 +893,7 @@ def cmd_scan(a):
         if rows:
             print(f"  {g}")
             print("\n".join(rows))
+    mark_seen(apps)
     refresh_pending(apps)
     print("\n加入备份：bk add <名称>")
 
@@ -966,13 +967,13 @@ def cmd_ignore(a):
 PENDING_COUNTS = {"missing": "个服务找不到", "path": "个路径不存在"}
 
 
-def problems(sel, apps):
-    """需要用户决定的事：未选择内容、新服务、本机找不到的服务、不存在的路径（不含已确认保留的）。"""
+def problems(sel, apps, seen):
+    """需要用户知道的事：未选择内容、新服务（没在菜单里看过的）、本机找不到的服务、不存在的路径。"""
     items = {}
     if not sel["apps"] and not sel["paths"]:
         items["empty"] = {"key": "empty", "type": "empty", "name": "", "detail": ""}
     for aid in sorted(apps):
-        if aid not in sel["apps"] and aid not in sel["ignored"]:
+        if aid not in sel["apps"] and aid not in sel["ignored"] and aid not in seen:
             items[f"new:{aid}"] = {"key": f"new:{aid}", "type": "new", "name": aid, "detail": apps[aid]["where"]}
     for aid, entry in sorted(sel["apps"].items()):
         if aid not in apps:
@@ -991,19 +992,27 @@ def problems(sel, apps):
 
 def refresh_pending(apps):
     """重新计算待处理项并存入状态；问题消失后清掉对应的“保留”记录。"""
+    seen = set(load(STATE, {}).get("seen", []))
     with SelLock():
         sel = selection()
-        raw = problems(sel, apps)
+        raw = problems(sel, apps, seen)
         acked = [k for k in sel["acked"] if k in {x["key"] for x in raw}]
         if acked != sel["acked"]:
             sel["acked"] = acked
             save(SEL, sel)
     items = [x for x in raw if x["key"] not in acked]
     st = load(STATE, {})
-    st.pop("notified", None)  # 旧版字段：提醒改由总服务器去重
     st["pending"] = items
     save(STATE, st)
     return items
+
+
+def mark_seen(apps):
+    """在列表里给用户看过的服务不算新服务，之后不再提醒。"""
+    st = load(STATE, {})
+    seen = set(st.pop("notified", [])) | set(st.get("seen", [])) | set(apps)  # notified 为旧版字段
+    st["seen"] = sorted(seen)
+    save(STATE, st)
 
 
 def live_pending():
@@ -2069,6 +2078,7 @@ def menu_content():
     """分组列出已备份、未备份和已忽略的服务；可连续处理，按 0 返回。"""
     print("正在扫描本机服务……")
     apps = discover()
+    mark_seen(apps)
     expanded = set()
     while True:
         sel = selection()
@@ -2091,9 +2101,9 @@ def menu_content():
             else:
                 rows.append((("upath", p), p if os.path.lexists(p) else f"{p}  不存在，已保留"))
         groups.append(("done", "已备份", "32", rows, []))
-        new = [x for x in pend if x["type"] == "new"]
+        new = [aid for aid in sorted(apps) if aid not in sel["apps"] and aid not in sel["ignored"]]
         groups.append(("new", "未备份", "33",
-                       [(("app", x["name"]), f"{pad(x['name'], 16)}{x['detail']}") for x in new],
+                       [(("app", aid), f"{pad(aid, 16)}{apps[aid]['where']}") for aid in new],
                        [(("ignore_all",), f"忽略这 {len(new)} 个服务")] if len(new) > 1 else []))
         groups.append(("ignored", "已忽略", None,
                        [(("app", aid), f"{pad(aid, 16)}{apps[aid]['where']}")
@@ -2305,10 +2315,7 @@ def menu():
             print(color("33", "还没有接入总服务器"))
         else:
             print(status_line(c))
-            sel = selection()
-            if os.path.exists(PASS) and not sel["apps"] and not sel["paths"]:
-                print(color("33", "还没选择备份内容，先选 1"))
-            elif os.path.exists(PASS):
+            if os.path.exists(PASS):
                 pend = live_pending()  # 未备份的新服务只提醒一次，列在“备份内容”里
                 if pend:
                     print(color("33", f"备份内容有 {len(pend)} 项需要处理：{pending_summary(pend)}，选 1 查看"))
