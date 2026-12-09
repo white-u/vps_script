@@ -75,16 +75,18 @@ python3 bk.py install <本机名称> <地址:SSH端口>   # 也可以直接给�
 | `bk time HH:MM` | 修改每天的备份时间 |
 | `bk label <名称>` | 修改显示名称，可用中文；下次备份后总服务器同步 |
 | `bk key` / `bk status` | 查看恢复密码 / 查看状态 |
-| `bk update` / `bk uninstall` | 在线更新 / 卸载（总服务器上的备份保留） |
+| `bk update` | 在线更新 |
+| `bk uninstall [--purge]` | 卸载定时器、命令和缓存，并移除安装时装上的 restic；`--purge` 同时删除 `/etc/bk`（含恢复密码）。恢复前的数据和总服务器上的备份保留 |
 
 | 总服务器上 | 作用 |
 | --- | --- |
 | `bk-server add <名称> <公钥>` | 接入机器；对已有名称运行会换成新公钥 |
-| `bk-server remove <名称> [--purge]` | 移除机器；加 `--purge` 同时删除它的备份 |
+| `bk-server remove <名称> [--purge]` | 移除机器账号和公钥，备份保留并改归 root；加 `--purge` 同时删除它的备份。用同一名称重新接入可接回原有备份 |
 | `bk-server status` | 每台机器的备份时间、上次结果和占用空间 |
 | `bk-server pause <名称或 all> [小时]` | 维护期间暂停“未收到备份”提醒，默认 24 小时，`0` 为恢复 |
 | `bk-server telegram` / `bk-server test` | 设置机器人 / 发送测试通知 |
-| `bk-server update` / `bk-server uninstall` | 在线更新 / 卸载：移除 sshd 隔离配置和定时检查，可选删除机器账号；备份保留 |
+| `bk-server update` | 在线更新 |
+| `bk-server uninstall [--purge]` | 移除 sshd 隔离配置、定时检查、命令和日志；`--purge` 同时删除机器账号、公钥和配置。备份保留并改归 root |
 
 ## 保留与通知
 

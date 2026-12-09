@@ -1371,7 +1371,9 @@ def cmd_install(a):
         host, port = a.server, "22"
     if not host or not port.isdigit():
         die("总服务器地址格式为 地址:SSH端口")
+    added = []  # 记录由 bk 装上的软件包，卸载时只移除这些
     if not shutil.which("restic") or not shutil.which("sftp"):
+        added = [p for p in ("restic",) if not shutil.which(p)]
         env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
         apt = ["apt-get", "install", "-y", "restic", "openssh-client"]
         if run(apt, check=False, env=env).returncode != 0:
@@ -1385,7 +1387,7 @@ def cmd_install(a):
         os.chmod(BIN, 0o755)
     old = load(CONF, {})
     c = {"name": a.name, "label": label, "host": host, "port": int(port), "time": old.get("time", "03:00"),
-         "tz": old.get("tz", "Asia/Shanghai")}
+         "tz": old.get("tz", "Asia/Shanghai"), "packages": sorted(set(old.get("packages", []) + added))}
     save(CONF, c)
     if not os.path.exists(KEY):
         run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"bk@{a.name}", "-f", KEY])
@@ -1499,16 +1501,41 @@ def cmd_status(a):
 
 def cmd_uninstall(a):
     need_root()
-    run(["systemctl", "disable", "--now", "bk.timer"], check=False, capture_output=True)
-    for f in (UNIT, TIMER, BIN):
+    interactive = not a.yes  # 无人值守需加 --yes；读不到确认时取消
+    if interactive and ask("卸载 bk？[y/N] ") not in ("y", "Y"):
+        return
+    c = load(CONF, {})
+    with Lock():  # 不在备份或恢复进行中卸载
+        run(["systemctl", "disable", "--now", "bk.timer"], check=False, capture_output=True)
+        for f in (UNIT, TIMER, BIN):
+            if os.path.exists(f):
+                os.remove(f)
+        run(["systemctl", "daemon-reload"], check=False)
+        shutil.rmtree(CACHE, ignore_errors=True)
+        state_dir = os.path.dirname(STATE)
+        befores = sorted(f"{state_dir}/{d}" for d in (os.listdir(state_dir) if os.path.isdir(state_dir) else [])
+                         if d.startswith("before-"))
+        purge = a.purge or (interactive and ask(
+            "同时删除 /etc/bk？其中的恢复密码删除后，总服务器上的备份将无法打开 [y/N] ") in ("y", "Y"))
+        if purge:
+            shutil.rmtree(CONF_DIR, ignore_errors=True)
+            for p in (STATE, f"{STATE}.tmp"):
+                if os.path.exists(p):
+                    os.remove(p)
+            if not befores:
+                shutil.rmtree(state_dir, ignore_errors=True)
+        pkgs = [p for p in c.get("packages", []) if shutil.which(p)]
+        if pkgs:
+            run(["apt-get", "purge", "-y"] + pkgs, check=False, capture_output=True,
+                env=dict(os.environ, DEBIAN_FRONTEND="noninteractive"))
+    for f in (LOCK, SEL_LOCK):
         if os.path.exists(f):
             os.remove(f)
-    run(["systemctl", "daemon-reload"], check=False)
-    shutil.rmtree(CACHE, ignore_errors=True)
-    if sys.stdin.isatty() and input("同时删除 /etc/bk（含恢复密码和选择记录）？[y/N] ").strip().lower() == "y":
-        shutil.rmtree(CONF_DIR, ignore_errors=True)
-        shutil.rmtree(os.path.dirname(STATE), ignore_errors=True)
-    success("bk 已卸载，总服务器上的备份保留")
+    success("bk 已卸载" + (f"，并移除 {'、'.join(pkgs)}" if pkgs else ""))
+    if befores:
+        warn(f"恢复前的数据保留在 {'、'.join(befores)}，确认不需要后手动删除")
+    if c.get("name"):
+        print(f"总服务器上的备份保留；不再需要时在总服务器运行：bk-server remove {c['name']} --purge")
 
 
 # ---------- 更新 ----------
@@ -1699,8 +1726,8 @@ def menu():
             continue
         text, fn = items[int(ch) - 1]
         if fn is None:
-            if ask("卸载 bk？[y/N] ") in ("y", "Y"):
-                menu_action(text, lambda: call(cmd_uninstall))
+            menu_action(text, lambda: call(cmd_uninstall, yes=False, purge=False))
+            if not os.path.exists(BIN):
                 return
             continue
         menu_action(text, fn)
@@ -1756,7 +1783,10 @@ def main():
     sub.add_parser("key", help="查看恢复密码").set_defaults(fn=cmd_key)
     sub.add_parser("status", help="查看状态").set_defaults(fn=cmd_status)
     sub.add_parser("update", help="在线更新").set_defaults(fn=cmd_update)
-    sub.add_parser("uninstall", help="卸载").set_defaults(fn=cmd_uninstall)
+    s = sub.add_parser("uninstall", help="卸载（总服务器上的备份保留）")
+    s.add_argument("--yes", action="store_true", help="不询问")
+    s.add_argument("--purge", action="store_true", help="同时删除 /etc/bk（含恢复密码）")
+    s.set_defaults(fn=cmd_uninstall)
     sub.add_parser("version").set_defaults(fn=lambda a: print(VERSION))
     a = p.parse_args()
     try:

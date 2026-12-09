@@ -214,6 +214,16 @@ def remove_sshd():
         shutil.copy2(backup, SSHD)
         die("sshd 配置检查未通过，已还原")
     run(["systemctl", "reload", "ssh"])
+    os.remove(backup)  # 已恢复到加入前的配置
+    for f in os.listdir(os.path.dirname(SSHD)):
+        if re.fullmatch(r"sshd_config\.bk-server\.\d+", f):
+            os.remove(os.path.join(os.path.dirname(SSHD), f))
+
+
+def release_home(home):
+    """账号删除后，把它的备份目录改归 root，避免留下无主文件。"""
+    if os.path.isdir(home):
+        run(["chown", "-R", "root:root", home], check=False)
 
 
 # ---------- 机器 ----------
@@ -267,7 +277,8 @@ def cmd_add(a):
         for sub in ("repo", "status"):
             p = os.path.join(home, sub)
             os.makedirs(p, exist_ok=True)
-            os.chown(p, pw.pw_uid, pw.pw_gid)
+            # 重新接入时目录里可能有改归 root 的旧备份，整体交还给这台机器
+            run(["chown", "-R", f"{pw.pw_uid}:{pw.pw_gid}", p])
             os.chmod(p, 0o700)
         os.makedirs(KEY_DIR, exist_ok=True)
         os.chmod(KEY_DIR, 0o755)
@@ -296,6 +307,7 @@ def cmd_remove(a):
         if os.path.exists(keyfile):
             os.remove(keyfile)
         run(["userdel", user], check=False)
+        release_home(os.path.join(c["root"], a.name))
         del h[a.name]
         save(HOSTS, h)
         st = load(STATE, {"hosts": {}})
@@ -498,18 +510,28 @@ def cmd_telegram(a):
 
 def cmd_uninstall(a):
     need_root()
-    remove_sshd()
-    for f in (CRON, BIN):
-        if os.path.exists(f):
-            os.remove(f)
-    root = config()["root"]
-    if sys.stdin.isatty() and input("同时删除机器账号、公钥和配置？[y/N] ").strip().lower() == "y":
-        for name in hosts():
-            run(["userdel", user_of(name)], check=False)
-        run(["groupdel", GROUP], check=False)
-        shutil.rmtree(CONF_DIR, ignore_errors=True)
-        shutil.rmtree(os.path.dirname(STATE), ignore_errors=True)
-    success(f"bk-server 已卸载，备份保留在 {root}")
+    interactive = not a.yes  # 无人值守需加 --yes；读不到确认时取消
+    if interactive and ask("卸载 bk-server？各机器将无法再上传备份 [y/N] ") not in ("y", "Y"):
+        return
+    c = config()
+    with Lock():
+        remove_sshd()
+        for f in (CRON, BIN, "/var/log/bk-server.log"):
+            if os.path.exists(f):
+                os.remove(f)
+        purge = a.purge or (interactive and ask("同时删除机器账号、公钥和配置？[y/N] ") in ("y", "Y"))
+        if purge:
+            for name in hosts():
+                run(["userdel", user_of(name)], check=False)
+                release_home(os.path.join(c["root"], name))
+            run(["groupdel", GROUP], check=False)
+            shutil.rmtree(CONF_DIR, ignore_errors=True)
+            shutil.rmtree(os.path.dirname(STATE), ignore_errors=True)
+    if os.path.exists(LOCK):
+        os.remove(LOCK)
+    success(f"bk-server 已卸载，备份保留在 {c['root']}")
+    if not purge:
+        print(f"机器账号和配置保留在 {CONF_DIR}，重新安装后继续使用")
 
 
 # ---------- 更新 ----------
@@ -664,8 +686,8 @@ def menu():
             continue
         text, fn = items[int(ch) - 1]
         if fn is None:
-            if ask("卸载 bk-server？[y/N] ") in ("y", "Y"):
-                menu_action(text, lambda: call(cmd_uninstall))
+            menu_action(text, lambda: call(cmd_uninstall, yes=False, purge=False))
+            if not os.path.exists(BIN):
                 return
             continue
         menu_action(text, fn)
@@ -706,7 +728,10 @@ def main():
     sub.add_parser("check", help="检查回执（定时任务）").set_defaults(fn=cmd_check)
     sub.add_parser("summary", help="发送汇总（定时任务）").set_defaults(fn=cmd_summary)
     sub.add_parser("update", help="在线更新").set_defaults(fn=cmd_update)
-    sub.add_parser("uninstall", help="卸载（备份保留）").set_defaults(fn=cmd_uninstall)
+    s = sub.add_parser("uninstall", help="卸载（备份保留）")
+    s.add_argument("--yes", action="store_true", help="不询问")
+    s.add_argument("--purge", action="store_true", help="同时删除机器账号、公钥和配置")
+    s.set_defaults(fn=cmd_uninstall)
     sub.add_parser("version").set_defaults(fn=lambda a: print(VERSION))
     a = p.parse_args()
     try:
