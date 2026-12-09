@@ -40,7 +40,7 @@ Debian / Ubuntu 缺少下载工具时，运行 `apt-get install -y curl ca-certi
 | 每日流量调节 | `tb` | [入站流量调节](TRAFFIC_BALANCE_DOC.md) |
 | 网络诊断 | `network_audit.sh` | [延迟、路由与吞吐](#网络诊断) |
 | 云端中控 | `worker.js` | [Cloudflare 与 Telegram 部署](部署教程.md) |
-| 备份 | `bk` / `bk-server` | [按应用挑选内容的加密备份](BK_DOC.md) |
+| 备份 | `bk` / `bk-server` | [按服务挑选内容的加密备份](BK_DOC.md) |
 
 [维护导航](AGENTS.md)
 

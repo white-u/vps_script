@@ -38,7 +38,7 @@ GROUP = "bk-clients"
 MARK_BEGIN = "# bk-server begin"
 MARK_END = "# bk-server end"
 DEFAULTS = {"root": "/home/bk", "tz": "Asia/Shanghai", "token": "", "chat": "",
-            "first": "03:00", "step": 15, "late": 60}
+            "first": "03:00", "step": 15, "late": 60, "mirror_remote": "", "mirror_path": ""}
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,23}$")
 
 
@@ -550,6 +550,15 @@ def cmd_check(a):
         if h and local.weekday() == 0 and local.hour >= 9 and st.get("summary_week") != week:
             outbox.append(summary_text(st))
             st["summary_week"] = week
+        problem = mirror_problem(st, now)
+        if problem and not st.get("mirror_warned"):
+            outbox.append(f"⚠️ 备份异地副本{problem}")
+            st["mirror_warned"] = True
+        elif not problem and st.pop("mirror_warned", None):
+            outbox.append("✅ 备份异地副本已恢复同步")
+        if mirror_target() and local.hour >= MIRROR_HOUR and st.get("mirror_day") != today:
+            st["mirror_day"] = today
+            start_mirror()  # 后台运行，不占用检查
         usage = shutil.disk_usage(c["root"])
         ratio = usage.used / usage.total
         if ratio > 0.9 and not st.get("disk_warned"):
@@ -744,6 +753,176 @@ def cmd_update(a):
     success(f"bk-server 已更新到 v{new}")
 
 
+# ---------- 异地副本 ----------
+
+MIRROR_UNIT = "bk-server-mirror"
+MIRROR_LOCK = "/run/bk-server-mirror.lock"
+MIRROR_HOUR = 7       # 每天这个钟点后同步（配置的时区），各机器的备份已基本完成
+MIRROR_KEEP = 30      # 异地被删除的文件在 deleted/ 下保留的天数
+MIRROR_STALE = 2      # 超过这么多天没有同步成功就提醒
+
+
+def mirror_target():
+    c = config()
+    return f"{c['mirror_remote']}{c['mirror_path']}" if c.get("mirror_remote") else ""
+
+
+def mirror_running():
+    r = run(["systemctl", "is-active", MIRROR_UNIT], check=False, capture_output=True)
+    return r.stdout.strip() in ("activating", "active")
+
+
+def start_mirror():
+    run(["systemd-run", f"--unit={MIRROR_UNIT}", "--collect", "--quiet", BIN, "mirror"],
+        check=False, capture_output=True)
+
+
+def cmd_mirror(a):
+    """把各机器的备份仓库同步到异地；异地被删除的文件先移到 deleted/<日期>/，保留一段时间。"""
+    need_root()
+    target = mirror_target()
+    if not target:
+        die("还没有设置异地副本")
+    lock = open(MIRROR_LOCK, "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        die("异地同步正在进行")
+    c = config()
+    start = int(time.time())
+    today = dt.datetime.fromtimestamp(start, tz()).strftime("%Y-%m-%d")
+    if hosts() and not any(os.path.isdir(os.path.join(c["root"], n, "repo")) for n in hosts()):
+        res = {"ok": False, "error": f"{c['root']} 下没有找到任何备份仓库，为避免清空异地副本，已停止同步"}
+    else:
+        r = run(["rclone", "sync", c["root"], f"{target}/current", "--include", "/*/repo/**",
+                 "--backup-dir", f"{target}/deleted/{today}", "--transfers", "4", "--log-level", "ERROR"],
+                check=False, capture_output=True)
+        lines = [x for x in r.stderr.strip().splitlines() if x.strip()]
+        res = {"ok": r.returncode == 0, "error": lines[-1][-200:] if lines and r.returncode else ""}
+        if r.returncode == 0:
+            run(["rclone", "delete", f"{target}/deleted", "--min-age", f"{MIRROR_KEEP}d", "--rmdirs"],
+                check=False, capture_output=True)
+    res.update(start=start, end=int(time.time()))
+    with Lock():
+        st = load(STATE, {"hosts": {}})
+        st["mirror"] = res
+        if res["ok"]:
+            st["mirror_ok"] = res["end"]
+        save(STATE, st)
+    if not res["ok"]:
+        die(f"异地同步失败：{res['error']}")
+    success(f"已同步到 {target}，用时 {res['end'] - start} 秒")
+
+
+def mirror_problem(st, now):
+    """异地副本当前的问题；没有设置或正常时返回空。"""
+    if not mirror_target():
+        return ""
+    m = st.get("mirror")
+    if m and not m.get("ok"):
+        return f"同步失败：{m.get('error') or '未知错误'}"
+    ok = st.get("mirror_ok")
+    if ok and now - ok > MIRROR_STALE * 86400:
+        return f"超过 {MIRROR_STALE} 天没有同步成功"
+    return ""
+
+
+def mirror_status(st):
+    if not mirror_target():
+        return color("33", "未设置")
+    if mirror_running():
+        return color("33", "同步中")
+    m = st.get("mirror")
+    if not m:
+        return f"{mirror_target()} · 还没有同步过"
+    res = color("32", "成功") if m.get("ok") else color("31", "失败")
+    return f"{mirror_target()} · 上次 {fmt_time(m['end'], True)} {res}"
+
+
+def setup_mirror():
+    """选择 rclone 中已配置的存储作为异地副本的目标。"""
+    if not shutil.which("rclone"):
+        if ask("异地副本使用 rclone，现在安装？[Y/n] ") in ("n", "N", None):
+            return
+        print("正在安装 rclone……")
+        env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+        r = run(["apt-get", "install", "-y", "-qq", "rclone"], check=False, capture_output=True, env=env)
+        if r.returncode != 0:
+            die("安装 rclone 失败：" + ((r.stderr or r.stdout).strip().splitlines() or [""])[-1])
+    remotes = [x.strip() for x in run(["rclone", "listremotes"], check=False,
+                                      capture_output=True).stdout.splitlines() if x.strip()]
+    if not remotes:
+        print("rclone 里还没有存储。先运行 rclone config 添加一个（如 Cloudflare R2、Backblaze B2，"
+              "或另一台服务器的 SFTP），再回到这里。")
+        return
+    for i, r in enumerate(remotes, 1):
+        option(i, r)
+    v = ask("选择存储（0 返回）：")
+    if not v or not v.isdigit() or not 1 <= int(v) <= len(remotes):
+        return
+    remote = remotes[int(v) - 1]
+    path = ask("存放路径（回车为 bk-backup，0 返回）：")
+    if path is None or path == "0":
+        return
+    path = path.strip("/") or "bk-backup"
+    print("正在检查能否写入……")
+    r = run(["rclone", "mkdir", f"{remote}{path}"], check=False, capture_output=True)
+    if r.returncode != 0:
+        die("无法写入：" + (r.stderr.strip().splitlines() or [""])[-1])
+    c = config()
+    c["mirror_remote"], c["mirror_path"] = remote, path
+    save(CONF, c)
+    success(f"异地副本设置为 {remote}{path}，每天 {MIRROR_HOUR:02d}:00 后同步")
+    if ask("现在开始第一次同步？首次会上传全部备份 [Y/n] ") not in ("n", "N", None):
+        start_mirror()
+        print("已在后台同步，进度在“设置 → 异地副本”查看")
+
+
+def menu_mirror():
+    if not mirror_target():
+        return setup_mirror()
+    while True:
+        st = load(STATE, {"hosts": {}})
+        heading("异地副本")
+        print(f"每天 {MIRROR_HOUR:02d}:00 后同步 · 异地删除的文件保留 {MIRROR_KEEP} 天")
+        print(mirror_status(st))
+        problem = mirror_problem(st, int(time.time()))
+        if problem:
+            print(color("31", problem))
+        rule()
+        option(1, "立即同步")
+        option(2, "更改目标")
+        option(3, "关闭异地副本")
+        print()
+        option(0, "返回")
+        print()
+        v = ask("请选择编号： ")
+        if v is None or v == "0":
+            return
+        if v == "1":
+            if mirror_running():
+                warn("正在同步，稍后再看")
+            else:
+                start_mirror()
+                success("已在后台开始同步")
+        elif v == "2":
+            menu_action("设置异地副本", setup_mirror)
+        elif v == "3":
+            if ask("关闭后不再同步，已有的异地副本保留 [y/N] ") in ("y", "Y"):
+                c = config()
+                c["mirror_remote"] = c["mirror_path"] = ""
+                save(CONF, c)
+                with Lock():
+                    s2 = load(STATE, {"hosts": {}})
+                    for k in ("mirror", "mirror_ok", "mirror_warned", "mirror_day"):
+                        s2.pop(k, None)
+                    save(STATE, s2)
+                success("已关闭异地副本")
+                return
+        else:
+            warn("无效选项，请按菜单输入编号。")
+
+
 # ---------- 菜单 ----------
 
 COLOR = sys.stdout.isatty() and "NO_COLOR" not in os.environ and os.environ.get("TERM", "") not in ("", "dumb")
@@ -838,7 +1017,12 @@ def print_overview(all_hosts=False):
     line = f"{len(h)} 台机器 · 磁盘 {fmt_size(usage.used)} / {fmt_size(usage.total)}"
     if not c["token"]:
         line += " · Telegram " + color("33", "未设置")
+    if not mirror_target():
+        line += " · 异地副本 " + color("33", "未设置")
     print(line)
+    problem = mirror_problem(st, now)
+    if problem:
+        print("  异地副本 · " + color("31", clip(problem, 48)))
     if not h:
         print(color("33", "还没有接入机器，选 2 接入"))
         return
@@ -986,8 +1170,9 @@ def menu_settings():
         print(f"存放目录 {c['root']} · 时区 {c['tz']}")
         rule()
         option(1, f"Telegram（{'已设置' if c['token'] else '未设置'}，设置后发送测试通知）")
-        option(2, "在线更新 bk-server")
-        option(3, "卸载 bk-server", "31")
+        option(2, f"异地副本（{mirror_status(load(STATE, {'hosts': {}}))}）")
+        option(3, "在线更新 bk-server")
+        option(4, "卸载 bk-server", "31")
         print()
         option(0, "返回")
         print()
@@ -997,8 +1182,11 @@ def menu_settings():
         if ch == "1":
             menu_action("设置 Telegram", lambda: call(cmd_telegram, token=None, chat=None))
         elif ch == "2":
-            menu_action("在线更新 bk-server", lambda: call(cmd_update))
+            menu_action("异地副本", menu_mirror)
+            continue
         elif ch == "3":
+            menu_action("在线更新 bk-server", lambda: call(cmd_update))
+        elif ch == "4":
             menu_action("卸载 bk-server", lambda: call(cmd_uninstall, yes=False, purge=False))
             if not os.path.exists(BIN):
                 return True
@@ -1078,6 +1266,7 @@ def main():
     s.add_argument("hours", type=int, nargs="?", default=24, help="小时数，0 为恢复")
     s.set_defaults(fn=cmd_pause)
     sub.add_parser("test", help="发送测试通知").set_defaults(fn=cmd_test)
+    sub.add_parser("mirror", help="立即同步异地副本").set_defaults(fn=cmd_mirror)
     sub.add_parser("check", help="检查回执（定时任务）").set_defaults(fn=cmd_check)
     sub.add_parser("summary", help="发送汇总（定时任务）").set_defaults(fn=cmd_summary)
     sub.add_parser("update", help="在线更新").set_defaults(fn=cmd_update)

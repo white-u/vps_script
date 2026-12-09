@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""bk：按应用挑选内容，每天加密备份到总服务器。
+"""bk：按服务挑选内容，每天加密备份到总服务器。
 
 安装：python3 bk.py install [本机名称] [总服务器地址:SSH端口]
 """
@@ -46,6 +46,7 @@ BIN = "/usr/local/bin/bk"
 UNIT = "/etc/systemd/system/bk.service"
 TIMER = "/etc/systemd/system/bk.timer"
 KEEP = ["--keep-daily", "7", "--keep-weekly", "4", "--keep-monthly", "6"]
+KEEP_BEFORE = 7  # 恢复前被替换下来的数据保留天数
 BIG = 500 * 1024 * 1024
 WALK_LIMIT = 20000
 
@@ -914,7 +915,7 @@ def cmd_add(a):
     apps = getattr(a, "apps", None) or discover()
     app = apps.get(a.target)
     if not app:
-        die(f"没有找到应用 {a.target}，运行 bk scan 查看")
+        die(f"没有找到服务 {a.target}，运行 bk scan 查看")
     prev = set(sel["apps"].get(a.target, {}).get("keys", []))
     chosen, total = checklist(app, set(prev), sys.stdin.isatty() and not a.yes)
     if chosen is None:
@@ -1168,6 +1169,8 @@ def cmd_run(a):
     if not a.auto and os.path.exists(PASS):
         ensure_timer(c)
     with Lock():
+        if not a.dry:
+            clean_befores()
         start = int(time.time())
         r = {"name": c["name"], "label": c.get("label", c["name"]), "start": start, "time": c["time"], "version": VERSION, "warnings": []}
         manual = not a.auto
@@ -1393,6 +1396,8 @@ def cmd_restore(a):
     snap = pick_snapshot(c, a.at)
     if not snap:
         return
+    if a.all:
+        return restore_all(c, snap)
     if not a.app:
         return restore_files(c, snap, a.path)
     return restore_app(c, snap, a.app, a.yes)
@@ -1542,10 +1547,10 @@ def recover_selection(c):
     print(f"已按 {fmt_time(snaps[0]['ts'], c)} 的备份恢复选择：{'、'.join(sel['apps']) or '仅路径'}")
 
 
-def restore_app(c, snap, aid, yes):
-    meta = snapshot_meta(c, snap)
+def restore_app(c, snap, aid, yes, meta=None):
+    meta = meta or snapshot_meta(c, snap)
     if not meta:
-        die("这份备份里没有应用信息")
+        die("这份备份里没有服务信息")
     entry = meta["apps"].get(aid)
     if not entry:
         die(f"这份备份里没有 {aid}，包含：{'、'.join(meta['apps'])}")
@@ -1611,7 +1616,59 @@ def restore_app(c, snap, aid, yes):
     shutil.rmtree(tmp, ignore_errors=True)
     success(f"已恢复到 {fmt_time(snap['ts'], c)}，{aid} 运行正常")
     if moved:
-        print(f"恢复前的数据保存在 {before}")
+        print(f"恢复前的数据保存在 {before}，{KEEP_BEFORE} 天后自动删除")
+
+
+def app_needs(app):
+    """恢复前需要先装好的东西：Docker 或程序本身（程序不在备份里）。"""
+    if app["control"].get("type") == "docker" and not shutil.which("docker"):
+        return "Docker"
+    progs = [p for p in app.get("programs", []) if not os.path.exists(p)]
+    return f"程序 {short_paths(progs)}" if progs else ""
+
+
+def restore_all(c, snap, meta=None):
+    """按顺序恢复这份备份里的全部服务；某项失败会自动换回，继续下一项。"""
+    meta = meta or snapshot_meta(c, snap)
+    if not meta or not meta["apps"]:
+        die("这份备份里没有服务信息")
+    names = sorted(n for n in meta["apps"] if n != "paths") + (["paths"] if "paths" in meta["apps"] else [])
+    label = {n: "单独备份的路径" if n == "paths" else n for n in names}
+    ready = [n for n in names if not app_needs(meta["apps"][n]["app"])]
+    print(f"\n备份 {fmt_time(snap['ts'], c)} 包含 {len(names)} 项，可以恢复："
+          f"{'、'.join(label[n] for n in ready) or '无'}")
+    for n in names:
+        if n not in ready:
+            warn(f"{label[n]} 需要先安装{app_needs(meta['apps'][n]['app'])}，这次跳过")
+    if not ready:
+        die("没有可以恢复的服务，先安装上面提到的程序")
+    if not confirm(f"将依次停止这 {len(ready)} 项并替换数据，继续？"):
+        return
+    results = []
+    for n in ready:
+        print(f"\n{color('1', label[n])}")
+        try:
+            restore_app(c, snap, n, True, meta)
+            results.append((n, ""))
+        except SystemExit:
+            results.append((n, LAST_ERROR or "恢复失败"))
+    print()
+    for n, err in results:
+        if err:
+            error(f"{label[n]}：{err}")
+    ok = [n for n, err in results if not err]
+    if ok:
+        success(f"已恢复 {len(ok)} 项：{'、'.join(label[n] for n in ok)}")
+
+
+def clean_befores():
+    """恢复前的旧数据保留 KEEP_BEFORE 天。"""
+    state_dir = os.path.dirname(STATE)
+    limit = time.time() - KEEP_BEFORE * 86400
+    for d in os.listdir(state_dir) if os.path.isdir(state_dir) else []:
+        m = re.fullmatch(r"before-.+-(\d+)", d)
+        if m and int(m.group(1)) < limit:
+            shutil.rmtree(os.path.join(state_dir, d), ignore_errors=True)
 
 
 # ---------- 安装与设置 ----------
@@ -1759,6 +1816,7 @@ def cmd_connect(a):
     c["time"], c["tz"] = sch.get("time", c["time"]), sch.get("tz", c["tz"])
     save(CONF, c)
     exists = sftp(c, ["ls /repo/config"]).returncode == 0
+    rejoined = False  # 输入恢复密码接回已有备份（多半是新机器）
     if not exists:
         pw = secrets.token_urlsafe(24)
         fd = os.open(PASS, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -1782,8 +1840,13 @@ def cmd_connect(a):
             die(f"恢复密码不对。忘记密码时，只能在总服务器运行 bk-server remove {c['name']} --purge "
                 "删除旧备份后重新接入")
         recover_selection(c)
+        rejoined = True
     write_timer(c)
     success(f"已连接，每天 {c['time']}（{c['tz']}）备份")
+    if rejoined and sys.stdin.isatty():  # 新机器接回已有备份：顺带提供整机恢复
+        snaps = snapshots(c)
+        if snaps and confirm(f"现在从最近一次备份（{fmt_time(snaps[0]['ts'], c)}）恢复全部服务？"):
+            restore_all(c, snaps[0])
 
 
 def cmd_time(a):
@@ -1833,7 +1896,7 @@ def cmd_status(a):
     sel = selection()
     st = load(STATE, {})
     print(f"本机 {c.get('label', c['name'])}（{c['name']}），总服务器 {c['host']}:{c['port']}，每天 {c['time']}（{c['tz']}）")
-    print(f"备份应用：{'、'.join(sel['apps']) or '无'}" + (f"，路径 {len(sel['paths'])} 个" if sel["paths"] else ""))
+    print(f"备份服务：{'、'.join(sel['apps']) or '无'}" + (f"，路径 {len(sel['paths'])} 个" if sel["paths"] else ""))
     last = st.get("last")
     if last:
         res = {"ok": "成功", "fail": f"失败：{last.get('error')}", "empty": "未选择内容"}.get(last["status"])
@@ -2016,7 +2079,7 @@ def menu_choose(title, options):
 
 def menu_content():
     """分组列出已备份、未备份和已忽略的服务；可连续处理，按 0 返回。"""
-    print("正在扫描本机应用……")
+    print("正在扫描本机服务……")
     apps = discover()
     expanded = set()
     while True:
@@ -2186,13 +2249,18 @@ def menu_restore():
     if not snap:
         return
     meta = snapshot_meta(c, snap) or {"apps": {}}
-    rows = [(n, f"应用 {n}") for n in meta["apps"] if n != "paths"]
+    rows = [("\0all", f"全部（{len(meta['apps'])} 项）")] if len(meta["apps"]) > 1 else []
+    rows += [(n, f"服务 {n}") for n in sorted(meta["apps"]) if n != "paths"]
+    if "paths" in meta["apps"]:
+        rows.append(("paths", "单独备份的路径，放回原位置"))
     rows.append(("\0files", "部分文件，恢复到 /root/bk-restore-<时间>/，不覆盖现有文件"))
     v = pick(rows, "恢复什么")
-    if v == "\0files":
+    if v == "\0all":
+        restore_all(c, snap, meta)
+    elif v == "\0files":
         restore_files(c, snap, None)
     elif v in meta["apps"]:
-        restore_app(c, snap, v, False)
+        restore_app(c, snap, v, False, meta)
     elif v:
         warn("无效选项，请按菜单输入编号。")
 
@@ -2296,23 +2364,23 @@ def main():
         except KeyboardInterrupt:
             print()
             return
-    p = argparse.ArgumentParser(prog="bk", description="按应用挑选内容，每天加密备份到总服务器")
+    p = argparse.ArgumentParser(prog="bk", description="按服务挑选内容，每天加密备份到总服务器")
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("install", help="安装并接入总服务器")
     s.add_argument("name", nargs="?", help="本机名称，可用中文，默认取主机名")
     s.add_argument("server", nargs="?", help="总服务器地址:SSH端口")
     s.set_defaults(fn=cmd_install)
     sub.add_parser("connect", help="连接总服务器、创建或接回备份仓库").set_defaults(fn=cmd_connect)
-    sub.add_parser("scan", help="查看本机应用").set_defaults(fn=cmd_scan)
+    sub.add_parser("scan", help="查看本机服务").set_defaults(fn=cmd_scan)
     for name, hlp in (("add", "加入备份并勾选内容"), ("edit", "重新勾选")):
         s = sub.add_parser(name, help=hlp)
-        s.add_argument("target", help="应用名或路径")
+        s.add_argument("target", help="服务名或路径")
         s.add_argument("--yes", action="store_true", help="使用默认勾选")
         s.set_defaults(fn=cmd_add)
     s = sub.add_parser("remove", help="不再备份")
     s.add_argument("target")
     s.set_defaults(fn=cmd_remove)
-    s = sub.add_parser("ignore", help="忽略应用，不再提醒")
+    s = sub.add_parser("ignore", help="忽略服务，不再提醒")
     s.add_argument("target")
     s.set_defaults(fn=cmd_ignore)
     s = sub.add_parser("show", help="查看备份内容")
@@ -2323,10 +2391,11 @@ def main():
     s.add_argument("--auto", action="store_true", help=argparse.SUPPRESS)
     s.set_defaults(fn=cmd_run)
     sub.add_parser("history", help="历史备份").set_defaults(fn=cmd_history)
-    s = sub.add_parser("restore", help="恢复文件或应用")
+    s = sub.add_parser("restore", help="恢复文件或服务")
     s.add_argument("app", nargs="?")
     s.add_argument("--at", help="备份编号或 ID，默认交互选择")
     s.add_argument("--path", help="只恢复这个路径（恢复文件时）")
+    s.add_argument("--all", action="store_true", help="恢复全部服务")
     s.add_argument("--yes", action="store_true")
     s.set_defaults(fn=cmd_restore)
     s = sub.add_parser("time", help="修改每天备份时间")
