@@ -1434,6 +1434,7 @@ def cmd_install(a):
         added = [p for p in ("restic",) if not shutil.which(p)]
         env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
         apt = ["apt-get", "install", "-y", "restic", "openssh-client"]
+        print("正在安装 restic……")
         if run(apt, check=False, env=env).returncode != 0:
             run(["apt-get", "update"], env=env)
             run(apt, env=env)
@@ -1449,6 +1450,7 @@ def cmd_install(a):
     save(CONF, c)
     if not os.path.exists(KEY):
         run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"bk@{a.name}", "-f", KEY])
+    print("正在读取总服务器指纹……")
     keys = out(["ssh-keyscan", "-p", port, "-t", "ed25519", "-T", "10", host])
     if not keys.strip():
         die(f"连不上总服务器 {host}:{port}")
@@ -1471,6 +1473,7 @@ def cmd_connect(a):
     c = conf()
     os.makedirs(CACHE, mode=0o700, exist_ok=True)
     local = f"{CACHE}/schedule.json"
+    print("正在连接总服务器……")
     r = sftp(c, [f"get /schedule.json {local}"])
     if r.returncode != 0:
         die("总服务器拒绝连接，确认已在总服务器运行 bk-server add")
@@ -1484,9 +1487,11 @@ def cmd_connect(a):
         fd = os.open(PASS, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
             f.write(pw + "\n")
+        print("正在创建加密备份仓库……")
         restic_ok(c, ["init"])
         if sys.stdin.isatty():
-            print(f"\n恢复密码（只显示这一次，请存进密码管理器）：\n\n  {pw}\n")
+            print(f"\n恢复密码（整台机器损坏时要用它恢复，请存进密码管理器；以后可用 bk key 查看）：\n\n  {pw}\n")
+            ask("存好后按回车继续：")
         else:
             print("备份仓库已创建，运行 bk key 查看恢复密码并存进密码管理器")
     elif not (os.path.exists(PASS) and restic(c, ["cat", "config"], check=False,
