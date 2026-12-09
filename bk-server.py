@@ -23,7 +23,7 @@ import urllib.request
 from zoneinfo import ZoneInfo
 
 VERSION = "1.0.0"
-SOURCE_URL = "https://raw.githubusercontent.com/white-u/vps_script/main/bk-server.py"
+REPO = "white-u/vps_script"
 CONF_DIR = "/etc/bk-server"
 CONF = f"{CONF_DIR}/config.json"
 HOSTS = f"{CONF_DIR}/hosts.json"
@@ -568,12 +568,24 @@ def version_tuple(v):
     return tuple(int(x) for x in v.split("."))
 
 
+def latest_url(file):
+    """按 main 最新提交号下载，避开 GitHub 缓存节点返回旧内容；查询失败时退回 main。"""
+    try:
+        req = urllib.request.Request(f"https://api.github.com/repos/{REPO}/commits/main",
+                                     headers={"Accept": "application/vnd.github.sha", "User-Agent": "bk-update"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            sha = r.read().decode().strip()
+        if re.fullmatch(r"[0-9a-f]{40}", sha):
+            return f"https://raw.githubusercontent.com/{REPO}/{sha}/{file}"
+    except Exception:  # noqa: BLE001
+        pass
+    return f"https://raw.githubusercontent.com/{REPO}/main/{file}"
+
+
 def cmd_update(a):
     need_root()
     try:
-        # 加时间参数绕过 GitHub 缓存，避免取到旧内容把较新的版本换回去
-        req = urllib.request.Request(f"{SOURCE_URL}?t={int(time.time())}", headers={"Cache-Control": "no-cache"})
-        with urllib.request.urlopen(req, timeout=30) as r:
+        with urllib.request.urlopen(latest_url("bk-server.py"), timeout=30) as r:
             data = r.read()
         text = data.decode()
         import ast

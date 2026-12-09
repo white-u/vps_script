@@ -5,7 +5,8 @@ VT_VERSION="1.3.0"
 VT_COMMAND=vt
 BIN_DIR=/usr/local/bin
 VT_LOCK_FILE=/run/vt-maintenance.lock
-SOURCE_URL=https://raw.githubusercontent.com/white-u/vps_script/main
+SOURCE_REPO=white-u/vps_script
+SOURCE_REF=
 PM_CONFIG_DIR=/etc/port_monitor
 TB_CONFIG_DIR=/etc/traffic-balance
 SCRIPT_DIR=
@@ -173,12 +174,20 @@ version_is_older() {
     return 1
 }
 
+# 按 main 最新提交号下载，避开 GitHub 缓存节点返回旧内容；查询失败时退回 main。
+resolve_source_ref() {
+    [[ -z $SOURCE_REF ]] || return 0
+    SOURCE_REF=$(curl -q -fsS --proto '=https' --connect-timeout 8 --max-time 15 \
+        -H 'Accept: application/vnd.github.sha' "https://api.github.com/repos/${SOURCE_REPO}/commits/main" 2>/dev/null) || SOURCE_REF=
+    [[ $SOURCE_REF =~ ^[0-9a-f]{40}$ ]] || SOURCE_REF=main
+}
+
 download_script() {
     local file=$1 target=$2
     ensure_downloader || return 1
-    # 时间参数绕过 GitHub 缓存，避免取到旧内容
+    resolve_source_ref
     curl -q -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 8 --max-time 30 \
-        -H 'Cache-Control: no-cache' -o "$target" "${SOURCE_URL}/${file}?t=$(date +%s)" || fail "无法下载 ${file}，可把脚本上传到 vt.sh 同目录后重试。"
+        -o "$target" "https://raw.githubusercontent.com/${SOURCE_REPO}/${SOURCE_REF}/${file}" || fail "无法下载 ${file}，可把脚本上传到 vt.sh 同目录后重试。"
 }
 
 install_script() (
