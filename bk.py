@@ -38,6 +38,7 @@ CACHE = "/var/cache/bk"
 STAGE = f"{CACHE}/stage"
 LISTS = f"{CACHE}/lists"
 LOCK = "/run/bk.lock"
+PROGRESS = "/run/bk-progress.json"
 SEL_LOCK = "/run/bk-selection.lock"
 BIN = "/usr/local/bin/bk"
 UNIT = "/etc/systemd/system/bk.service"
@@ -234,8 +235,8 @@ class SelLock:
 
 
 class NoInterrupt:
-    """替换数据期间暂缓 Ctrl+C 和 TERM，结束后再处理。"""
-    SIGS = {signal.SIGINT, signal.SIGTERM}
+    """替换数据期间暂缓 Ctrl+C、TERM 和 SSH 断开，结束后再处理。"""
+    SIGS = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
 
     def __enter__(self):
         signal.pthread_sigmask(signal.SIG_BLOCK, self.SIGS)
@@ -260,11 +261,68 @@ def sftp(c, commands):
     return run(cmd, check=False, input="\n".join(commands) + "\n", capture_output=True)
 
 
-def restic(c, args, **kw):
+def restic_cmd(c, args):
     env = dict(os.environ, RESTIC_REPOSITORY=f"sftp:bk-{c['name']}@{c['host']}:/repo",
-               RESTIC_PASSWORD_FILE=PASS, RESTIC_CACHE_DIR=f"{CACHE}/restic")
+               RESTIC_PASSWORD_FILE=PASS, RESTIC_CACHE_DIR=f"{CACHE}/restic", RESTIC_PROGRESS_FPS="0.5")
     opts = ["-o", "sftp.command=" + shlex.join(ssh_sftp_cmd(c))]
-    return run(["restic"] + opts + args, env=env, **kw)
+    return ["restic"] + opts + args, env
+
+
+def restic(c, args, **kw):
+    cmd, env = restic_cmd(c, args)
+    return run(cmd, env=env, **kw)
+
+
+def progress_text(p):
+    text = f"{p['label']} {p['percent']:.0%}"
+    if p.get("total"):
+        text += f"（{fmt_size(p['done'])} / {fmt_size(p['total'])}）"
+    eta = p.get("eta")
+    if eta:
+        text += f"，预计还需 {eta // 60} 分 {eta % 60} 秒" if eta >= 60 else f"，预计还需 {eta} 秒"
+    return text
+
+
+def restic_stream(c, args, label):
+    """运行 restic --json：终端上实时刷新进度，同时写进度文件供菜单查看。返回 (退出码, 汇总, 错误输出)。"""
+    cmd, env = restic_cmd(c, args + ["--json"])
+    tty = sys.stdout.isatty()
+    summary, last, start = {}, 0.0, int(time.time())
+    with tempfile.TemporaryFile("w+") as err:
+        p = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=err, text=True)
+        try:
+            for line in p.stdout:
+                try:
+                    j = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                kind = j.get("message_type")
+                if kind == "summary":
+                    summary = j
+                elif kind == "status" and time.time() - last >= 2:
+                    last = time.time()
+                    info = {"label": label, "start": start, "percent": j.get("percent_done", 0) or 0,
+                            "done": j.get("bytes_done", j.get("bytes_restored", 0)) or 0,
+                            "total": j.get("total_bytes", 0) or 0, "eta": j.get("seconds_remaining")}
+                    save(PROGRESS, info, mode=0o644)
+                    if tty:
+                        print("\r\033[K" + progress_text(info), end="", flush=True)
+            rc = p.wait()
+        finally:
+            if p.poll() is None:
+                p.kill()
+            if tty and last:
+                print("\r\033[K", end="", flush=True)
+            if os.path.exists(PROGRESS):
+                os.remove(PROGRESS)
+        err.seek(0)
+        return rc, summary, err.read()
+
+
+def restic_restore(c, args):
+    rc, _, err = restic_stream(c, args, "正在取回")
+    if rc != 0:
+        die((err.strip().splitlines() or ["restic 恢复失败"])[-1])
 
 
 def restic_ok(c, args):
@@ -1081,21 +1139,13 @@ def backup(c, plan, sel):
     inc, exc = write_lists(plan)
     # 只有本机使用这个仓库，且已持有本机锁：清掉异常中断留下的仓库锁
     restic(c, ["unlock", "--quiet"], check=False, capture_output=True)
-    res = restic(c, ["backup", "--files-from-verbatim", inc, "--exclude-file", exc, "--host", c["name"],
-                     "--tag", "bk", "--json", "--quiet"], check=False, capture_output=True)
-    summary = {}
-    for line in res.stdout.splitlines():
-        try:
-            j = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if j.get("message_type") == "summary":
-            summary = j
+    rc, summary, err = restic_stream(c, ["backup", "--files-from-verbatim", inc, "--exclude-file", exc,
+                                         "--host", c["name"], "--tag", "bk"], "正在备份")
     warnings = []
-    if res.returncode == 3:
+    if rc == 3:
         warnings.append("部分文件读取失败，其余已备份")
-    elif res.returncode != 0 or not summary:
-        raise RuntimeError((res.stderr.strip().splitlines() or ["restic 备份失败"])[-1])
+    elif rc != 0 or not summary:
+        raise RuntimeError((err.strip().splitlines() or ["restic 备份失败"])[-1])
     forget = ["forget", "--host", c["name"], "--tag", "bk"] + KEEP
     if dt.date.today().weekday() == 6:
         forget.append("--prune")
@@ -1207,7 +1257,7 @@ def restore_files(c, snap, path):
         path = os.path.realpath(path)
         # 数据库备份的是导出副本，存放在 stage/db 下，一并取回
         args += ["--include", restic_pattern(path), "--include", restic_pattern(stage_db(path))]
-    restic_ok(c, args)
+    restic_restore(c, args)
     staged = target + STAGE
     if os.path.isdir(f"{staged}/db"):
         for dirpath, _, names in os.walk(f"{staged}/db"):
@@ -1344,11 +1394,14 @@ def restore_app(c, snap, aid, yes):
         die("已取消")
     paths = [p for it in inc for p in it["paths"]]
     dbs = entry.get("dbs", [])
+    for old in os.listdir(CACHE) if os.path.isdir(CACHE) else []:
+        if old.startswith("restore-"):  # 上次中断留下的临时目录
+            shutil.rmtree(os.path.join(CACHE, old), ignore_errors=True)
     tmp = tempfile.mkdtemp(prefix="restore-", dir=CACHE)
     args = ["restore", snap["id"], "--target", tmp]
     for p in paths + [stage_db(d) for d in dbs]:
         args += ["--include", restic_pattern(p)]
-    restic_ok(c, args)
+    restic_restore(c, args)
     # 先放目录和文件，再放数据库副本（数据库可能在目录里面）
     sources = [(tmp + p, p) for p in paths if p not in dbs] + [(tmp + stage_db(d), d) for d in dbs]
     targets = [p for p in paths if p not in dbs] + dbs
@@ -1794,10 +1847,20 @@ def menu_content():
         warn("无效选项，请按菜单输入编号。")
 
 
+def backup_running():
+    return out(["systemctl", "is-active", "bk.service"]).strip() in ("activating", "active", "reloading")
+
+
 def menu_backup():
+    if backup_running():
+        warn("已有备份正在进行，回到菜单可查看进度")
+        return
     call(cmd_run, dry=True, auto=False)
-    if confirm("\n开始备份？", default=True):
-        call(cmd_run, dry=False, auto=False)
+    if not confirm("\n在后台开始备份？", default=True):
+        return
+    ensure_timer(conf())
+    run(["systemctl", "start", "--no-block", "bk.service"])
+    success("已在后台开始备份，断开 SSH 也不影响；完成后 Telegram 通知，回到菜单可查看进度")
 
 
 def menu_restore():
@@ -1875,6 +1938,9 @@ def menu():
                        "empty": ("未选择内容", "33")}.get(last["status"], ("未知", "33"))
                 line += f" · 上次 {fmt_time(last['start'], c)} " + color(res[1], res[0])
             print(line)
+            if backup_running():
+                prog = load(PROGRESS, None)
+                print(color("33", progress_text(prog) if prog else "正在备份（准备中）"))
         rule()
         if not c:
             items = [("接入总服务器", lambda: call(cmd_install, name=None, server=None))]
