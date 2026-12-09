@@ -697,30 +697,23 @@ fetch_python_script() {
 }
 
 open_backup() (
-    local role=$1 command=bk file=bk.py tmp name server rc=0
+    local role=$1 command=bk file=bk.py tmp rc=0
     export VT_BK_FROM_TOOLBOX=1
     if [[ $role == server ]]; then command=bk-server; file=bk-server.py; fi
     require_root || return 1
     has_systemd || { fail '备份需要正在运行的 systemd。'; return 1; }
     command -v python3 >/dev/null || { fail '备份需要 Python 3，请用 root 运行 apt-get install -y python3 后重试。'; return 1; }
     if [[ ! -x $BIN_DIR/$command ]]; then
-        if [[ $role == client ]]; then
-            read_choice '本机名称： ' name && [[ -n $name ]] || return 0
-            read_choice '总服务器地址:端口： ' server && [[ -n $server ]] || return 0
-        else
+        if [[ $role == server ]]; then
             confirm '安装备份总服务器？将修改 sshd 配置' || return 0
         fi
         tmp=$(mktemp -d "${TMPDIR:-/tmp}/vt-bk.XXXXXX") || return 1
         trap 'rm -rf -- "$tmp"' EXIT
         fetch_python_script "$file" "$tmp/$file" || return 1
-        if [[ $role == client ]]; then
-            python3 "$tmp/$file" install "$name" "$server" || rc=$?
-        else
-            python3 "$tmp/$file" install || rc=$?
-        fi
-        if (( rc != 0 )) || [[ ! -x $BIN_DIR/$command ]]; then
-            menu_error "$file 未完成（退出码 $rc）。"; return 1
-        fi
+        # 本机名称和总服务器地址由 bk 询问，名称默认取主机名。
+        python3 "$tmp/$file" install || rc=$?
+        if (( rc != 0 )); then menu_error "$file 未完成（退出码 $rc）。"; return 1; fi
+        [[ -x $BIN_DIR/$command ]] || return 0
     fi
     "$BIN_DIR/$command" || rc=$?
     if (( rc != 0 )); then menu_error "$command 未完成（退出码 $rc）。"; fi

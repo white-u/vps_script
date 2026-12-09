@@ -245,9 +245,9 @@ def write_schedule(name, slot):
 
 def cmd_add(a):
     need_root()
-    name, key = a.name, " ".join(a.key).strip()
+    name, key = a.name.strip().lower(), " ".join(a.key).strip()
     if not NAME_RE.match(name):
-        die("名称只能用小写字母、数字和 -，最长 24 位")
+        die("名称只能用字母、数字和 -，最长 24 位")
     if not re.match(r"^ssh-ed25519 [A-Za-z0-9+/=]+( \S+)?$", key):
         die("公钥格式不对，应以 ssh-ed25519 开头")
     c = config()
@@ -323,6 +323,12 @@ def last_due(slot, now):
     return int(t.timestamp())
 
 
+def display(name, info):
+    """通知里用显示名称；没有或与标识相同时用标识。"""
+    label = info.get("label")
+    return label if label and label != name else name
+
+
 def receipt_text(name, r):
     if r.get("status") == "empty":
         lines = [f"⚠️ {name} 还没有选择备份内容，运行 bk scan 和 bk add"]
@@ -361,7 +367,11 @@ def cmd_check(a):
                 except (ValueError, OSError):
                     os.remove(p)
                     continue
-                if notify(receipt_text(name, r)) or not c["token"]:
+                label = re.sub(r"[\x00-\x1f\x7f]", "", str(r.get("label") or ""))[:32].strip()
+                if label and label != info.get("label"):
+                    info["label"] = label  # 显示名称随回执同步
+                    save(HOSTS, h)
+                if notify(receipt_text(display(name, info), r)) or not c["token"]:
                     os.remove(p)
                     s["last"] = {k: r.get(k) for k in ("start", "end", "status", "error", "added",
                                                        "snapshot", "time", "version")}
@@ -376,7 +386,7 @@ def cmd_check(a):
             due = last_due(info["time"], now)
             if last["start"] < due - 600 and now > due + c["late"] * 60:
                 if s.get("overdue_for") != due:
-                    if notify(f"⚠️ {name} 未收到备份（计划 {fmt_time(due)}）"):
+                    if notify(f"⚠️ {display(name, info)} 未收到备份（计划 {fmt_time(due)}）"):
                         s["overdue_for"] = due
         save(STATE, st)
 
@@ -401,7 +411,9 @@ def status_text():
             state = f"✅ {fmt_time(last['end'], True)}"
         else:
             state = f"❌ {fmt_time(last.get('end') or last['start'], True)} {last.get('error', '')}"
-        lines.append(f"{name}  每天 {info['time']}  {state}  占用 {fmt_size(size)}")
+        shown = display(name, info)
+        shown = f"{shown}（{name}）" if shown != name else name
+        lines.append(f"{shown}  每天 {info['time']}  {state}  占用 {fmt_size(size)}")
     usage = shutil.disk_usage(c["root"])
     lines.append(f"合计 {fmt_size(total)}，磁盘已用 {fmt_size(usage.used)} / {fmt_size(usage.total)}")
     return "\n".join(lines)

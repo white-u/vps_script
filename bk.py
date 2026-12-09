@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """bk：按应用挑选内容，每天加密备份到总服务器。
 
-安装：python3 bk.py install <本机名称> <总服务器地址:端口>
+安装：python3 bk.py install [本机名称] [总服务器地址:SSH端口]
 """
 
 import argparse
@@ -143,7 +143,7 @@ def need_root():
 def conf():
     c = load(CONF, None)
     if not c:
-        die("还没有安装，先运行 bk install <本机名称> <总服务器地址:端口>")
+        die("还没有安装，先运行 bk install")
     return c
 
 
@@ -968,7 +968,7 @@ def cmd_run(a):
     c = conf()
     with Lock():
         start = int(time.time())
-        r = {"name": c["name"], "start": start, "time": c["time"], "version": VERSION, "warnings": []}
+        r = {"name": c["name"], "label": c.get("label", c["name"]), "start": start, "time": c["time"], "version": VERSION, "warnings": []}
         st = load(STATE, {})
         try:
             sel = selection()
@@ -1328,15 +1328,49 @@ def write_timer(c):
     run(["systemctl", "restart", "bk.timer"])
 
 
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,23}$")
+
+
+def default_name():
+    """主机名转成合法的机器名称：小写，只留字母、数字和 -，最长 24 位。"""
+    name = re.sub(r"[^a-z0-9-]+", "-", os.uname().nodename.split(".")[0].lower())
+    name = re.sub(r"-{2,}", "-", name).strip("-")[:24].rstrip("-")
+    return name if NAME_RE.match(name) else ""
+
+
 def cmd_install(a):
     need_root()
     if not shutil.which("systemctl") or not os.path.exists("/etc/debian_version"):
         die("只支持使用 systemd 的 Debian / Ubuntu")
-    if not re.match(r"^[a-z0-9][a-z0-9-]{0,23}$", a.name):
-        die("名称只能用小写字母、数字和 -，最长 24 位")
-    host, _, port = a.server.rpartition(":")
+    if not a.name or not a.server:
+        if not sys.stdin.isatty():
+            die("用法：bk install <本机名称> <总服务器地址:SSH端口>")
+        if not a.name:
+            dflt = default_name()
+            a.name = (ask(f"本机名称（回车使用 {dflt}）：" if dflt else "本机名称：") or "") or dflt
+            if not a.name:
+                return
+        if not a.server:
+            a.server = ask("总服务器地址:SSH端口（只填地址时用 22）：") or ""
+            if not a.server:
+                return
+    # 标识会成为总服务器上的用户名和目录名，只能用小写英文；显示名称保留原样，可以是中文
+    label = a.name.strip()
+    a.name = label.lower()
+    if not NAME_RE.match(a.name):
+        a.name = default_name()
+        if not a.name:
+            if not sys.stdin.isatty():
+                die("主机名无法转成标识，请用字母、数字和 - 作为本机名称")
+            a.name = (ask("英文标识（字母、数字和 -）：") or "").lower()
+            if not NAME_RE.match(a.name):
+                die("标识只能用字母、数字和 -，最长 24 位")
+        print(f"显示名称 {label}，标识 {a.name}")
+    host, sep, port = a.server.rpartition(":")
+    if not sep:
+        host, port = a.server, "22"
     if not host or not port.isdigit():
-        die("总服务器地址格式为 地址:端口")
+        die("总服务器地址格式为 地址:SSH端口")
     if not shutil.which("restic") or not shutil.which("sftp"):
         env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
         apt = ["apt-get", "install", "-y", "restic", "openssh-client"]
@@ -1350,7 +1384,7 @@ def cmd_install(a):
         shutil.copy2(src, BIN)
         os.chmod(BIN, 0o755)
     old = load(CONF, {})
-    c = {"name": a.name, "host": host, "port": int(port), "time": old.get("time", "03:00"),
+    c = {"name": a.name, "label": label, "host": host, "port": int(port), "time": old.get("time", "03:00"),
          "tz": old.get("tz", "Asia/Shanghai")}
     save(CONF, c)
     if not os.path.exists(KEY):
@@ -1419,6 +1453,17 @@ def cmd_time(a):
     success(f"已改为每天 {a.time}（{c['tz']}）")
 
 
+def cmd_label(a):
+    need_root()
+    c = conf()
+    label = a.label.strip()
+    if not label or len(label) > 32:
+        die("显示名称不能为空，最长 32 个字")
+    c["label"] = label
+    save(CONF, c)
+    success(f"显示名称已改为 {label}，下次备份后总服务器同步")
+
+
 def cmd_key(a):
     need_root()
     with open(PASS) as f:
@@ -1441,7 +1486,7 @@ def cmd_status(a):
     c = conf()
     sel = selection()
     st = load(STATE, {})
-    print(f"本机 {c['name']}，总服务器 {c['host']}:{c['port']}，每天 {c['time']}（{c['tz']}）")
+    print(f"本机 {c.get('label', c['name'])}（{c['name']}），总服务器 {c['host']}:{c['port']}，每天 {c['time']}（{c['tz']}）")
     print(f"备份应用：{'、'.join(sel['apps']) or '无'}" + (f"，路径 {len(sel['paths'])} 个" if sel["paths"] else ""))
     last = st.get("last")
     if last:
@@ -1566,12 +1611,7 @@ def pick(rows, prompt):
 
 
 def menu_install():
-    name = ask("本机名称：")
-    if not name:
-        return
-    server = ask("总服务器地址:端口：")
-    if server:
-        call(cmd_install, name=name, server=server)
+    call(cmd_install, name=None, server=None)
 
 
 def menu_add():
@@ -1604,6 +1644,12 @@ def menu_restore_app():
         call(cmd_restore, app=target, at=None, path=None, yes=False)
 
 
+def menu_label():
+    v = ask("新的显示名称：")
+    if v:
+        call(cmd_label, label=v)
+
+
 def menu_time():
     t = ask("每天备份时间（HH:MM）：")
     if t:
@@ -1614,7 +1660,7 @@ def menu():
     need_root()
     while True:
         c = load(CONF, None)
-        heading(f"本机备份 · {c['name']}" if c else "本机备份")
+        heading(f"本机备份 · {c.get('label', c['name'])}" if c else "本机备份")
         if c:
             print(f"总服务器 {c['host']}:{c['port']} · 每天 {c['time']}（{c['tz']}）")
             last = load(STATE, {}).get("last")
@@ -1637,6 +1683,7 @@ def menu():
                      ("恢复文件", lambda: call(cmd_restore, app=None, at=None, path=None, yes=False)),
                      ("恢复应用", menu_restore_app),
                      ("修改备份时间", menu_time),
+                     ("修改显示名称", menu_label),
                      ("查看恢复密码", lambda: call(cmd_key))]
         items += [("在线更新 bk", lambda: call(cmd_update)), ("卸载 bk", None)]
         for i, (text, _) in enumerate(items, 1):
@@ -1670,8 +1717,8 @@ def main():
     p = argparse.ArgumentParser(prog="bk", description="按应用挑选内容，每天加密备份到总服务器")
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("install", help="安装并接入总服务器")
-    s.add_argument("name")
-    s.add_argument("server", help="地址:端口")
+    s.add_argument("name", nargs="?", help="本机名称，可用中文，默认取主机名")
+    s.add_argument("server", nargs="?", help="总服务器地址:SSH端口")
     s.set_defaults(fn=cmd_install)
     sub.add_parser("connect", help="连接总服务器、创建或接回备份仓库").set_defaults(fn=cmd_connect)
     sub.add_parser("scan", help="查看本机应用").set_defaults(fn=cmd_scan)
@@ -1703,6 +1750,9 @@ def main():
     s = sub.add_parser("time", help="修改每天备份时间")
     s.add_argument("time", help="HH:MM")
     s.set_defaults(fn=cmd_time)
+    s = sub.add_parser("label", help="修改显示名称（可用中文）")
+    s.add_argument("label")
+    s.set_defaults(fn=cmd_label)
     sub.add_parser("key", help="查看恢复密码").set_defaults(fn=cmd_key)
     sub.add_parser("status", help="查看状态").set_defaults(fn=cmd_status)
     sub.add_parser("update", help="在线更新").set_defaults(fn=cmd_update)
